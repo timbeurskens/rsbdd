@@ -76,32 +76,35 @@ impl BDDSet {
         self
     }
 
+    /// Add all elements of `other` to this set
     pub fn union(&self, other: &Self) -> &Self {
-        let _self = self.bdd.borrow().clone();
-        self.bdd
-            .replace(self.env.or(_self, other.bdd.borrow().clone()));
+        let result = self.env.or(self.to_bdd(), other.to_bdd());
+        self.bdd.replace(result);
         self
     }
 
+    /// Keep only the elements that are also in `other`
     pub fn intersect(&self, other: &Self) -> &Self {
-        let _self = self.bdd.borrow().clone();
-
-        self.bdd
-            .replace(self.env.and(_self, other.bdd.borrow().clone()));
+        let result = self.env.and(self.to_bdd(), other.to_bdd());
+        self.bdd.replace(result);
         self
     }
 
+    /// Remove all elements of `other` from this set (the relative complement `self \ other`)
     pub fn complement(&self, other: &Self) -> &Self {
-        let new: BDD<usize> = self.bdd.borrow().clone();
-
-        self.bdd
-            .replace(self.env.and(new, other.bdd.borrow().clone()));
-
+        let result = self.env.and(self.to_bdd(), self.env.not(other.to_bdd()));
+        self.bdd.replace(result);
         self
     }
 
+    /// Determine whether `e` is in this set, without changing the set
     pub fn contains<T: BDDCategorizable>(&self, e: T) -> bool {
-        let singleton = Self::from_element(e, self.bits, &self.env);
-        self.intersect(&singleton) == &singleton
+        let singleton = Self::from_element(e, self.bits, &self.env).to_bdd();
+        self.env.and(self.to_bdd(), singleton.clone()) == singleton
+    }
+
+    // Clones the BDD so that no borrow is held while the set is updated, as `other` may be `self`.
+    fn to_bdd(&self) -> BDD<usize> {
+        self.bdd.borrow().clone()
     }
 }
