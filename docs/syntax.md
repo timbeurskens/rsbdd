@@ -216,7 +216,7 @@ a => -b;
 
 Sub-formulae can be named using `let name := formula;` at the start of a file. A definition is used by its name (or
 `{name}`) in all following definitions and constraints, and is replaced by its formula when evaluated. A definition may
-refer to the variable of an enclosing fixed point.
+refer to the variable of an enclosing fixed point. Using a `{name}` without a definition is an error.
 
 ```
 let init := -x & -y;

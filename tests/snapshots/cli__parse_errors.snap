@@ -1,6 +1,6 @@
 ---
 source: tests/cli.rs
-expression: "run_formulas(&[\"\", \"a &\", \"&\", \"(a\", \"a)\", \"a b\", \"[a, b\", \"[a] = \",\n\"exists # a\", \"if a then b\",])"
+expression: "run_formulas(&[\"\", \"a &\", \"&\", \"(a\", \"a)\", \"a b\", \"[a, b\", \"[a] = \",\n\"exists # a\", \"if a then b\", \"~a\", \"a & @ b\", \"a & \\\"unterminated\", \"-(a b c\",\n\"-[a, b] c d\", \"a & {undefined}\", \"let f := {undefined}; a & f\",])"
 ---
 $ rsbdd -t --evaluate=
 status: 1
@@ -64,3 +64,45 @@ status: 1
 --- stdout
 --- stderr
 Error: Expected Else, got Some(Eof)
+
+$ rsbdd -t --evaluate=~a
+status: 1
+--- stdout
+--- stderr
+Error: Unexpected character '~'
+
+$ rsbdd -t --evaluate=a & @ b
+status: 1
+--- stdout
+--- stderr
+Error: Unexpected character '@'
+
+$ rsbdd -t --evaluate=a & "unterminated
+status: 1
+--- stdout
+--- stderr
+Error: Unexpected character '"'
+
+$ rsbdd -t --evaluate=-(a b c
+status: 1
+--- stdout
+--- stderr
+Error: Expected CloseParen, got Some(Ident(NamedSymbol { name: "b", id: 1 }))
+
+$ rsbdd -t --evaluate=-[a, b] c d
+status: 1
+--- stdout
+--- stderr
+Error: Expected countable operator, got Some(Ident(NamedSymbol { name: "c", id: 2 }))
+
+$ rsbdd -t --evaluate=a & {undefined}
+status: 1
+--- stdout
+--- stderr
+Error: Undefined reference {undefined}
+
+$ rsbdd -t --evaluate=let f := {undefined}; a & f
+status: 1
+--- stdout
+--- stderr
+Error: Undefined reference {undefined}

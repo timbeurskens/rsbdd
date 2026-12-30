@@ -117,7 +117,7 @@ Generates a random edge list formatted graph
 Usage: sudoku_gen [OPTIONS] [INPUT] [OUTPUT]
 
 Arguments:
-  [INPUT]   The input sudoku file
+  [INPUT]   The input sudoku file, any character other than 1-9 is a blank cell
   [OUTPUT]  The output rsbdd file
 
 Options:

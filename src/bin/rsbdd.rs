@@ -3,6 +3,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::io;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::num::NonZeroUsize;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -102,7 +103,7 @@ struct Args {
         help_heading = "Benchmarking"
     )]
     /// Repeat the solving process n times for more accurate performance reports.
-    benchmark: Option<usize>,
+    benchmark: Option<NonZeroUsize>,
 
     #[clap(
         short = 'g',
@@ -174,7 +175,7 @@ fn main() -> anyhow::Result<ExitCode> {
     }
     let filter = args.filter.unwrap_or(TruthTableEntry::Any);
 
-    let repeat = args.benchmark.unwrap_or(1);
+    let repeat = args.benchmark.map_or(1, NonZeroUsize::get);
 
     let mut reader = if let Some(inline_str) = &args.evaluate {
         Box::new(BufReader::new(inline_str.as_bytes())) as Box<dyn BufRead>
@@ -197,6 +198,7 @@ fn main() -> anyhow::Result<ExitCode> {
     };
 
     let input_parsed = ParsedFormula::new(&mut reader, pre_variable_ordering)?;
+    input_parsed.check_references()?;
 
     if let Some(limit) = args
         .memory_limit
@@ -239,7 +241,7 @@ fn main() -> anyhow::Result<ExitCode> {
     }
 
     // only print performance results when the benchmark flag is available, and more than 1 run has completed
-    if args.benchmark.is_some() && repeat > 0 {
+    if args.benchmark.is_some() {
         print_performance_results(&exec_times);
 
         if args.plot {

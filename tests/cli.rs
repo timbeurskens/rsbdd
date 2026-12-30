@@ -62,6 +62,13 @@ fn test_parse_errors() {
         "[a] = ",
         "exists # a",
         "if a then b",
+        "~a",
+        "a & @ b",
+        "a & \"unterminated",
+        "-(a b c",
+        "-[a, b] c d",
+        "a & {undefined}",
+        "let f := {undefined}; a & f",
     ]));
 }
 
@@ -93,10 +100,25 @@ fn test_formula_edge_cases() {
         "mu X # X | a",
         "mu X # X",
         "nu X # X",
-        "{undefined}",
         "\"only a comment\" a",
         "a and b or not c",
     ]));
+}
+
+#[test]
+fn test_ordering_with_unused_variables() {
+    let ordering = "tests/data/ordering/unused_variables.txt";
+
+    insta::assert_snapshot!(
+        ["a | (b & -b)", "a & -b"]
+            .map(|f| run(&["-t", "-f", "true", "-o", ordering, "-e", f]))
+            .join("\n")
+    );
+}
+
+#[test]
+fn test_benchmark_requires_a_run() {
+    insta::assert_snapshot!(run(&["-b", "0", "-e", "true"]));
 }
 
 #[test]

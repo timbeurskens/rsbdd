@@ -7,16 +7,16 @@ $ rsbdd -t -f true examples/sudoku.txt
 status: 1
 --- stdout
 --- stderr
-Error: Unexpected token Countable(4)
+Error: Unexpected character '.'
 
 $ rsbdd -v examples/sudoku.txt
 status: 1
 --- stdout
 --- stderr
-Error: Unexpected token Countable(4)
+Error: Unexpected character '.'
 
 $ rsbdd -m -t -f true examples/sudoku.txt
 status: 1
 --- stdout
 --- stderr
-Error: Unexpected token Countable(4)
+Error: Unexpected character '.'
