@@ -106,7 +106,7 @@ struct Args {
         value_name = "N",
         help_heading = "Benchmarking"
     )]
-    /// Repeat the solving process n times for more accurate performance reports.
+    /// Solve the formula n times, each time from scratch, and report the runtime.
     benchmark: Option<usize>,
 
     #[clap(
@@ -245,7 +245,7 @@ fn main() -> anyhow::Result<ExitCode> {
     {
         env.set_memory_limit(limit);
     }
-    let input_parsed = ParsedFormula::new_with_env(env, &mut reader, pre_variable_ordering)?;
+    let mut input_parsed = ParsedFormula::new_with_env(env, &mut reader, pre_variable_ordering)?;
 
     if let Some(parsetree_filename) = args.parsetree {
         let graph = SymbolicParseTree::new(&input_parsed.bdd);
@@ -262,6 +262,13 @@ fn main() -> anyhow::Result<ExitCode> {
 
     // Benchmark: repeat n times and log runtime per iteration
     for i in 0..repeat {
+        // a used environment still holds the nodes and cached operations of the previous run
+        if i > 0 {
+            let env = BDDEnv::new();
+            env.set_memory_limit(input_parsed.env.memory_limit());
+            input_parsed.env = Rc::new(env);
+        }
+
         let tick = Instant::now();
         result = input_parsed.eval();
         exec_times.push(tick.elapsed());
@@ -429,11 +436,11 @@ fn print_performance_results(results: &[Duration]) {
     let (min, max, median, mean, stddev) = stats(results);
 
     eprintln!("Runtime report for {} iterations:", results.len());
-    eprintln!("Min runtime: {:.4}s", min);
-    eprintln!("Max runtime: {:.4}s", max);
-    eprintln!("Median runtime: {:.4}s", median);
-    eprintln!("Mean runtime: {:.4}s", mean);
-    eprintln!("Standard deviation: {:.4}s", stddev);
+    eprintln!("Min runtime: {:.6}s", min);
+    eprintln!("Max runtime: {:.6}s", max);
+    eprintln!("Median runtime: {:.6}s", median);
+    eprintln!("Mean runtime: {:.6}s", mean);
+    eprintln!("Standard deviation: {:.6}s", stddev);
 }
 
 // invoke gnuplot to show the run-time distribution plot
