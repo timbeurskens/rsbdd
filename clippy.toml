@@ -1,1 +1,2 @@
 disallowed-types = ["std::collections::HashMap", "std::collections::HashSet", "std::collections::hash_map::DefaultHasher"]
+allow-unwrap-in-tests = true
