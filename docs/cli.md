@@ -37,12 +37,14 @@ Benchmarking:
   -g, --plot           Use GNUPlot to plot the runtime distribution
 
 Solver:
-  -l, --memory-limit <MiB>  Limit the memory used by the solver, nodes exceeding the limit are paged to disk [default: 75% of available
-                            memory]
+  -l, --memory-limit <MiB>  Limit the memory used by the solver, nodes exceeding the limit are paged to disk. With --prove, answer
+                            'unknown' if the clauses exceed the limit [default: 75% of available memory]
   -P, --prove               Prove the formula in first-order logic by superposition, with the rewrite rules as axioms, and print the
                             proof
       --witness             With --prove, print a witness of every atom quantifier that is existential in a proven goal: the atoms
                             that are true in a choice that satisfies an `exists`, or falsifies a `forall` under a negation
+  -T, --timeout <SECONDS>   With --prove, answer 'unknown' if there is no proof or countermodel after about this many seconds
+                            [default: no limit]
 
 Without output options, the satisfying rows of the truth table are printed.
 Exit status: 10 if the formula is satisfiable, 20 if it is unsatisfiable, 1 or 2 on errors.

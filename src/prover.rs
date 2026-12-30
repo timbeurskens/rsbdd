@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -14,10 +15,15 @@ use crate::rewriter::{
     Rewriter, Rule, Substitution, complete, invalid, join, lpo, match_pattern, normalize,
     occurs_as_term, positions, rank, replace, resolve, size, split_rules, subst, term, unify,
 };
+use crate::stack::with_deep_stack;
 use crate::types::{erasable, erase, typing_axioms};
 
 const PROVER_STEPS: usize = 100000;
+/// The steps to find a contradiction between the rules alone, after a proof that also uses the goal
+const RULE_STEPS: usize = 200;
 const DISTRIBUTION_LIMIT: usize = 4;
+/// The origin of the clauses of the negated goal
+const GOAL: &str = "negated goal";
 
 /// The result of a proof attempt
 pub enum Outcome {
@@ -26,7 +32,7 @@ pub enum Outcome {
     Proven(Vec<String>, Vec<Vec<DomainConstant>>),
     /// The formula is not valid: the clauses are saturated without the empty clause, or have a finite countermodel
     Disproven(Option<Model>),
-    /// No proof was found within the step limit
+    /// No proof was found within the step, time or memory limit
     Unknown,
 }
 
@@ -78,11 +84,41 @@ pub struct Prover {
     // whether atom quantifiers record witnesses: only while the goal is input, and only if they are requested
     witnessing: bool,
     witnesses: Vec<Vec<DomainConstant>>,
+    // the estimated number of bytes used by the clauses, and its limit
+    memory: usize,
+    memory_limit: usize,
+    deadline: Option<Instant>,
 }
 
 impl Prover {
     /// Prove a formula, with the witnesses of the atom quantifiers that are existential in the goal if `witnesses` is set
     pub fn prove(parsed: &ParsedFormula, witnesses: bool) -> io::Result<Outcome> {
+        Self::prove_within(parsed, witnesses, None)
+    }
+
+    /// Prove a formula as [`Self::prove`] does, but give up after about `time_limit`. The first half of the time is for
+    /// the proof, and the remaining time for a countermodel. The clauses may use as much memory as the limit of the
+    /// environment of the formula.
+    pub fn prove_within(
+        parsed: &ParsedFormula,
+        witnesses: bool,
+        time_limit: Option<Duration>,
+    ) -> io::Result<Outcome> {
+        match with_deep_stack(|| Self::prove_formula(parsed, witnesses, time_limit)) {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(Outcome::Unknown),
+            outcome => outcome,
+        }
+    }
+
+    fn prove_formula(
+        parsed: &ParsedFormula,
+        witnesses: bool,
+        time_limit: Option<Duration>,
+    ) -> io::Result<Outcome> {
+        // a limit which does not fit in an instant is no limit
+        let start = Instant::now();
+        let after = |limit: Option<Duration>| limit.and_then(|limit| start.checked_add(limit));
+        let deadline = after(time_limit);
         let (rules, goal, universe) = split_rules(parsed)?;
         let mut prover = Self {
             clauses: Vec::new(),
@@ -98,6 +134,9 @@ impl Prover {
             finite: parsed.clone(),
             witnessing: false,
             witnesses: Vec::new(),
+            memory: 0,
+            memory_limit: parsed.env.memory_limit(),
+            deadline,
         };
 
         let no_rules = rules.is_empty();
@@ -154,8 +193,9 @@ impl Prover {
             }
             goal
         };
+        let axioms = prover.clauses.len();
         prover.witnessing = witnesses;
-        prover.input(&goal, false, "negated goal")?;
+        prover.input(&goal, false, GOAL)?;
         prover.witnessing = false;
 
         let mut ranks = FxHashMap::default();
@@ -169,11 +209,19 @@ impl Prover {
         prover.precedence = ranks;
 
         let input = prover.clauses.len();
-        let outcome = prover.saturate();
+        prover.deadline = after(time_limit.map(|limit| limit / 2));
+        let outcome = prover.saturate(PROVER_STEPS)?;
         if let Outcome::Proven(proof, _) = outcome {
+            // everything follows from contradictory rules, also if this proof happens to use the goal
+            if !no_rules {
+                prover.clauses.truncate(axioms);
+                prover.memory = 0;
+                prover.deadline = deadline;
+                prover.saturate(RULE_STEPS)?;
+            }
             return Ok(Outcome::Proven(proof, prover.witnesses));
         }
-        Ok(find_model(&prover.clauses[..input], &prover.top)
+        Ok(find_model(&prover.clauses[..input], &prover.top, deadline)
             .map_or(outcome, |model| Outcome::Disproven(Some(model))))
     }
 
@@ -298,6 +346,10 @@ impl Prover {
         Ok(())
     }
 
+    fn is_expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
     /// The clauses of the negation normal form of a formula (or its negation), with Skolemized existentials
     fn nnf(
         &mut self,
@@ -306,6 +358,9 @@ impl Prover {
         scope: &Scope,
     ) -> io::Result<Vec<Vec<Literal>>> {
         use BinaryOperator::{And, Equals, Iff, Implies, ImpliesInv, Nand, Nor, Or, Xor};
+        if self.is_expired() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let literal = |l: DomainConstant, r: DomainConstant| vec![vec![Literal { positive, l, r }]];
 
         Ok(match f {
@@ -450,7 +505,7 @@ impl Prover {
                 && scope.universals.is_empty() =>
             {
                 finite.bdd = *body;
-                let body = finite.eval();
+                let body = finite.try_eval()?;
                 if q == QuantifierType::Exists {
                     self.witness(&body, &vars);
                     finite.env.exists(vars, body)
@@ -461,7 +516,7 @@ impl Prover {
             }
             ground => {
                 finite.bdd = ground;
-                finite.eval()
+                finite.try_eval()?
             }
         };
         let root = self.definition(&bdd, scope, &mut FxHashMap::default())?;
@@ -644,7 +699,11 @@ impl Prover {
                 l: subst(&l.l, &theta),
                 r: subst(&l.r, &theta),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let symbols: usize = literals.iter().map(|l| size(&l.l) + size(&l.r)).sum();
+        self.memory += size_of::<Clause>()
+            + literals.len() * size_of::<Literal>()
+            + symbols * size_of::<DomainConstant>();
         self.clauses.push(Clause {
             literals,
             vars,
@@ -654,7 +713,21 @@ impl Prover {
         self.clauses.len() - 1
     }
 
-    fn saturate(&mut self) -> Outcome {
+    /// The outcome for the empty clause `c`. The rules are contradictory if it does not depend on the goal.
+    fn proven(&self, c: usize) -> io::Result<Outcome> {
+        if self
+            .derivation(c)
+            .iter()
+            .all(|&c| self.clauses[c].origin != GOAL)
+        {
+            return Err(invalid(
+                "the rewrite rules contradict each other, so every formula would be a theorem",
+            ));
+        }
+        Ok(Outcome::Proven(self.proof(c), Vec::new()))
+    }
+
+    fn saturate(&mut self, steps: usize) -> io::Result<Outcome> {
         let mut by_weight = BinaryHeap::new();
         let mut by_age = BinaryHeap::new();
         let mut taken = FxHashSet::default();
@@ -662,7 +735,7 @@ impl Prover {
         let mut active: Vec<usize> = Vec::new();
         let mut demodulators: Vec<(Rule, usize)> = Vec::new();
 
-        for step in 0..PROVER_STEPS {
+        for step in 0..steps {
             for c in std::mem::take(&mut passive) {
                 by_weight.push(Reverse((self.weight(c), c)));
                 by_age.push(Reverse(c));
@@ -680,14 +753,14 @@ impl Prover {
                 }
             };
             let Some(given) = next(&taken, &mut by_weight, &mut by_age) else {
-                return Outcome::Disproven(None);
+                return Ok(Outcome::Disproven(None));
             };
             taken.insert(given);
             let Some(given) = self.simplify(given, &active, &demodulators) else {
                 continue;
             };
             if self.clauses[given].literals.is_empty() {
-                return Outcome::Proven(self.proof(given), Vec::new());
+                return self.proven(given);
             }
 
             active.retain(|&a| !self.subsumes(given, a));
@@ -698,6 +771,9 @@ impl Prover {
 
             let copy = self.rename(given);
             for &other in &active {
+                if self.is_expired() || self.memory > self.memory_limit {
+                    return Ok(Outcome::Unknown);
+                }
                 let other = if other == given { copy } else { other };
                 for (a, b) in [(given, other), (other, given)] {
                     for conclusion in self.superpose(a, b) {
@@ -712,10 +788,10 @@ impl Prover {
                 .iter()
                 .find(|&&c| self.clauses[c].literals.is_empty())
             {
-                return Outcome::Proven(self.proof(empty), Vec::new());
+                return self.proven(empty);
             }
         }
-        Outcome::Unknown
+        Ok(Outcome::Unknown)
     }
 
     fn weight(&self, c: usize) -> usize {
@@ -745,8 +821,8 @@ impl Prover {
         let mut used = Vec::new();
         let mut changed = false;
         for literal in &self.clauses[c].literals {
-            let l = demodulate(&literal.l, demodulators, &mut used)?;
-            let r = demodulate(&literal.r, demodulators, &mut used)?;
+            let l = demodulate(&literal.l, demodulators, &mut used);
+            let r = demodulate(&literal.r, demodulators, &mut used);
             changed |= l != literal.l || r != literal.r;
             let simplified = Literal {
                 positive: literal.positive,
@@ -1013,8 +1089,8 @@ impl Prover {
             .collect()
     }
 
-    /// The derivation of a clause, one line per clause
-    fn proof(&self, c: usize) -> Vec<String> {
+    /// A clause with all clauses it was derived from
+    fn derivation(&self, c: usize) -> FxHashSet<usize> {
         let mut used = FxHashSet::default();
         let mut stack = vec![c];
         while let Some(c) = stack.pop() {
@@ -1022,7 +1098,13 @@ impl Prover {
                 stack.extend(&self.clauses[c].parents);
             }
         }
-        used.into_iter()
+        used
+    }
+
+    /// The derivation of a clause, one line per clause
+    fn proof(&self, c: usize) -> Vec<String> {
+        self.derivation(c)
+            .into_iter()
             .sorted()
             .map(|c| {
                 let clause = &self.clauses[c];
@@ -1084,12 +1166,14 @@ fn demodulate(
     t: &DomainConstant,
     demodulators: &[(Rule, usize)],
     used: &mut Vec<usize>,
-) -> Option<DomainConstant> {
+) -> DomainConstant {
     let mut t = t.clone();
     'rewrite: loop {
         for (rule, clause) in demodulators {
-            let s = normalize(&t, std::slice::from_ref(rule)).ok()?;
-            if s != t {
+            // a term which grows too large is not simplified, as deleting its clause would be unsound
+            if let Ok(s) = normalize(&t, std::slice::from_ref(rule))
+                && s != t
+            {
                 t = s;
                 if !used.contains(clause) {
                     used.push(*clause);
@@ -1097,7 +1181,7 @@ fn demodulate(
                 continue 'rewrite;
             }
         }
-        return Some(t);
+        return t;
     }
 }
 

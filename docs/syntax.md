@@ -216,8 +216,8 @@ The rsbdd language supports least-fixpoint (`lfp` / `mu`) and greatest-fixpoint 
 respectively minimal or maximal solution by repeatedly applying a given transformer function until the solution is
 stable.
 
-Only monotonic transformer functions are guaranteed to terminate. Termination of fixed point operations are not checked
-and will run indefinatedly if not handled correctly.
+The transformer function must be monotonic: every step of a least fixed point may only make more true, and every step of
+a greatest fixed point less. A step that does not, as in `lfp X # -X`, is an error.
 
 Its basic properties are defined as follows.
 

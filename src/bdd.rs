@@ -18,7 +18,7 @@ macro_rules! bdd {
             let mut input_reader = std::io::BufReader::new(input.as_bytes());
             let parsed_formula = rsbdd::parser::ParsedFormula::new(&mut input_reader, None)?;
 
-            Ok(parsed_formula.eval())
+            Ok(parsed_formula.try_eval()?)
         })()
     };
 }
