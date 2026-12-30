@@ -33,7 +33,17 @@ fn snapshot_file(name: &str, path: &std::path::Path) {
 
 #[test]
 fn test_examples() {
-    insta::glob!("../examples", "*.txt", |p| snapshot_file("examples", p));
+    insta::glob!("../examples", "*.txt", |p| {
+        // The truth table is too large for a snapshot: see test_hardest_logic_puzzle
+        if !p.ends_with("hardest_logic_puzzle.txt") {
+            snapshot_file("examples", p);
+        }
+    });
+}
+
+#[test]
+fn test_hardest_logic_puzzle() {
+    insta::assert_snapshot!(run(&["-m", "-v", "examples/hardest_logic_puzzle.txt"]));
 }
 
 #[test]
