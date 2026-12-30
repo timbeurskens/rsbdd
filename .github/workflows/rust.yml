@@ -15,8 +15,19 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v2
-      - name: Build
+      - uses: actions/checkout@v7
+      # The checks below run even if an earlier one failed, so one run reports every problem.
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Run tests (debug)
+        if: ${{ !cancelled() }}
+        run: cargo test --verbose --workspace --locked
+      - name: Build (release)
+        if: ${{ !cancelled() }}
         run: cargo build --verbose --release --examples --bins --lib
-      - name: Run tests
+      - name: Run tests (release)
+        if: ${{ !cancelled() }}
         run: cargo test --verbose --release --workspace
