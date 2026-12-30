@@ -122,6 +122,10 @@ pub struct Rewriter {
     // the number of nodes of the ground instances of quantifiers, which may not exceed the memory limit
     ground_nodes: usize,
     node_budget: usize,
+    // the variables and Skolem functions of a first-order proof, whose values may be equal to any other term
+    unknowns: FxHashSet<NamedSymbol>,
+    // whether terms were told apart by their names
+    compared: bool,
 }
 
 impl Rewriter {
@@ -173,6 +177,8 @@ impl Rewriter {
             expanding: FxHashSet::default(),
             ground_nodes: 0,
             node_budget: parsed.env.memory_limit() / FORMULA_NODE_BYTES,
+            unknowns: FxHashSet::default(),
+            compared: false,
         };
         Ok((rewriter, formula))
     }
@@ -188,6 +194,55 @@ impl Rewriter {
         self.rules.iter().any(|rule| same_functor(&rule.lhs, t))
     }
 
+    /// Set the symbols of terms that may be equal to any other term. A formula that has to tell such a term apart from
+    /// another term cannot be expanded.
+    pub(crate) fn set_unknowns(&mut self, unknowns: impl Iterator<Item = NamedSymbol>) {
+        self.unknowns = unknowns.collect();
+    }
+
+    /// Whether a formula was expanded by assuming that terms with distinct names are not equal
+    pub(crate) const fn compared_names(&self) -> bool {
+        self.compared
+    }
+
+    /// Whether two terms in normal form are unequal for all values of the unknowns, if the names in the terms are
+    /// unique
+    fn distinct(&self, a: &DomainConstant, b: &DomainConstant) -> bool {
+        // a function with rules may have any value until it is applied to a known term
+        let known = |t: &DomainConstant| {
+            let (f, _) = head(t, &[]).expect("no variables");
+            !self.unknowns.contains(f)
+                && (!self
+                    .term_rules
+                    .iter()
+                    .any(|rule| same_functor(&rule.lhs, t))
+                    || !mentions(t, &self.unknowns))
+        };
+        if a == b || !known(a) || !known(b) {
+            return false;
+        }
+        match (a, b) {
+            (DomainConstant::Application(_, xs), DomainConstant::Application(_, ys))
+                if same_functor(a, b) =>
+            {
+                xs.iter().zip(ys).any(|(x, y)| self.distinct(x, y))
+            }
+            _ => ![a, b].into_iter().any(is_wildcard),
+        }
+    }
+
+    /// Tell two terms in normal form apart by their names, which is not possible if an unknown may make them equal
+    fn tell_apart(&mut self, a: &DomainConstant, b: &DomainConstant) -> io::Result<()> {
+        self.compared = true;
+        if self.unknowns.is_empty() || self.distinct(a, b) {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "{a} and {b} are compared by name in counting, a fixed point or an atom quantifier, but a variable may make \
+             them equal, which is not supported in a first-order proof"
+        )))
+    }
+
     pub(crate) fn expand(
         &mut self,
         formula: &SymbolicBDD,
@@ -198,11 +253,12 @@ impl Rewriter {
         Ok(match formula {
             SymbolicBDD::RuleApplication(t) => return self.apply(subst(t, theta)),
             SymbolicBDD::BinaryOp(BinaryOperator::Equals, l, r) => {
-                if normalize(&term(l, theta)?, &self.term_rules)?
-                    == normalize(&term(r, theta)?, &self.term_rules)?
-                {
+                let l = normalize(&term(l, theta)?, &self.term_rules)?;
+                let r = normalize(&term(r, theta)?, &self.term_rules)?;
+                if l == r {
                     SymbolicBDD::True
                 } else {
+                    self.tell_apart(&l, &r)?;
                     SymbolicBDD::False
                 }
             }
@@ -234,10 +290,12 @@ impl Rewriter {
                     .iter()
                     .map(|p| normalize(&subst(p, theta), &self.term_rules))
                     .collect::<io::Result<_>>()?;
-                let mut vars = Vec::new();
-                self.matching_atoms(&body, &patterns, &mut vars);
-                vars.sort_by_key(|v| v.id);
-                vars.dedup();
+                let vars = self.matching_atoms(&body, &|atom| {
+                    patterns
+                        .iter()
+                        .any(|p| match_pattern(p, atom, &[], &mut Substitution::default()))
+                });
+                self.tell_atoms_apart(&body, &patterns, &vars)?;
                 quantify(*q, vars, body)
             }
             SymbolicBDD::Not(f) => match expand(f)? {
@@ -367,6 +425,8 @@ impl Rewriter {
             let mut sigma = Substitution::default();
             if match_pattern(&rule.lhs, &ground, &rule.vars, &mut sigma) {
                 bodies.push(self.expand(&rule.rhs, &sigma)?);
+            } else if ground.as_guard().is_none() && same_functor(&rule.lhs, &ground) {
+                self.compared = true;
             }
         }
 
@@ -508,32 +568,57 @@ impl Rewriter {
         v
     }
 
-    /// Collect the variables in a formula of the atoms matching one of the patterns
-    fn matching_atoms(
-        &self,
-        formula: &SymbolicBDD,
+    /// An atom quantifier over `vars` treats the atoms in its body as independent, and leaves out the atoms that do not
+    /// match a pattern, so the atoms and patterns must be told apart
+    fn tell_atoms_apart(
+        &mut self,
+        body: &SymbolicBDD,
         patterns: &[DomainConstant],
-        vars: &mut Vec<NamedSymbol>,
-    ) {
-        match formula {
-            SymbolicBDD::Var(v) => {
-                let atom =
-                    v.id.checked_sub(self.base_id)
-                        .and_then(|i| self.grounds.get(i));
-                if atom.is_some_and(|atom| {
-                    patterns
-                        .iter()
-                        .any(|p| match_pattern(p, atom, &[], &mut Substitution::default()))
-                }) {
-                    vars.push(v.clone());
+        vars: &[NamedSymbol],
+    ) -> io::Result<()> {
+        let atoms =
+            self.matching_atoms(body, &|atom| patterns.iter().any(|p| same_functor(p, atom)));
+        if self.unknowns.is_empty() {
+            self.compared |= atoms.len() > 1 || atoms.len() > vars.len();
+            return Ok(());
+        }
+        for (i, v) in atoms.iter().enumerate() {
+            let atom = self.grounds[v.id - self.base_id].clone();
+            let quantified = vars.contains(v);
+            for pattern in patterns.iter().filter(|p| same_functor(p, &atom)) {
+                if !quantified {
+                    self.tell_apart(pattern, &atom)?;
                 }
             }
-            other => {
-                for c in other.children() {
-                    self.matching_atoms(c, patterns, vars);
+            for w in &atoms[i + 1..] {
+                let other = self.grounds[w.id - self.base_id].clone();
+                if same_functor(&atom, &other) && (quantified || vars.contains(w)) {
+                    self.tell_apart(&atom, &other)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The variables in a formula of the atoms for which `matches` holds
+    fn matching_atoms(
+        &self,
+        formula: &SymbolicBDD,
+        matches: &dyn Fn(&DomainConstant) -> bool,
+    ) -> Vec<NamedSymbol> {
+        let mut vars = Vec::new();
+        let mut stack = vec![formula];
+        while let Some(f) = stack.pop() {
+            if let SymbolicBDD::Var(v) = f
+                && self.atom_of(v).is_some_and(matches)
+            {
+                vars.push(v.clone());
+            }
+            stack.extend(f.children());
+        }
+        vars.sort_by_key(|v| v.id);
+        vars.dedup();
+        vars
     }
 }
 
@@ -847,7 +932,7 @@ pub(crate) fn match_pattern(
     sigma: &mut Substitution,
 ) -> bool {
     match (pattern, ground) {
-        (DomainConstant::Terminal(v), _) if v.name.as_str() == "_" => true,
+        _ if is_wildcard(pattern) => true,
         (DomainConstant::Terminal(v), _) if vars.contains(v) => {
             sigma.entry(v.clone()).or_insert_with(|| ground.clone()) == ground
         }
@@ -860,6 +945,21 @@ pub(crate) fn match_pattern(
                     .all(|(p, g)| match_pattern(p, g, vars, sigma))
         }
         _ => pattern == ground,
+    }
+}
+
+/// Whether a pattern is `_`, which matches any term
+fn is_wildcard(t: &DomainConstant) -> bool {
+    matches!(t, DomainConstant::Terminal(v) if v.name.as_str() == "_")
+}
+
+/// Whether one of the symbols occurs in a term, as a constant or as a function
+fn mentions(t: &DomainConstant, symbols: &FxHashSet<NamedSymbol>) -> bool {
+    match t {
+        DomainConstant::Terminal(c) => symbols.contains(c),
+        DomainConstant::Application(f, args) => {
+            symbols.contains(f) || args.iter().any(|a| mentions(a, symbols))
+        }
     }
 }
 

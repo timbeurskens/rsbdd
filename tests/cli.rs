@@ -199,6 +199,32 @@ fn test_type_errors() {
     ]));
 }
 
+/// The type checker should not overflow the stack on a long list of constraints
+#[test]
+fn test_type_check_long_list() {
+    let run = |last: &str| {
+        let formula = format!(
+            "let a: type; let c: a; {}{last}",
+            "(x | -y) & ".repeat(10_000)
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_rsbdd"))
+            .args(["-e", &formula])
+            .output()
+            .expect("failed to run rsbdd");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (status, stderr) = run("x");
+    assert_eq!(status, Some(10), "{stderr}");
+
+    let (status, stderr) = run("c");
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("type error: c is a term"), "{stderr}");
+}
+
 #[test]
 fn test_declarations() {
     insta::assert_snapshot!(run_formulas(&[
