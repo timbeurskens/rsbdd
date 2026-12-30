@@ -70,6 +70,33 @@ fn test_parser() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn parser_errors_include_readable_tokens_and_source_locations() {
+    let error = ParsedFormula::new(&mut BufReader::new(b"(true\n".as_slice()), None)
+        .expect_err("unclosed parenthesis should fail to parse");
+    assert_eq!(
+        error.to_string(),
+        "expected `)`, found end of input at line 2, column 1"
+    );
+
+    let error = ParsedFormula::new(&mut BufReader::new(b"true &\n&".as_slice()), None)
+        .expect_err("a binary operator without a left operand should fail to parse");
+    assert_eq!(
+        error.to_string(),
+        "unexpected token `&` at line 2, column 1"
+    );
+
+    let error = ParsedFormula::new(
+        &mut BufReader::new(b"let a: type; true &\n&".as_slice()),
+        None,
+    )
+    .expect_err("the declaration should not affect later source locations");
+    assert_eq!(
+        error.to_string(),
+        "unexpected token `&` at line 2, column 1"
+    );
+}
+
 fn parse_and_evaluate(test_str: &str) -> io::Result<BDD<usize>> {
     let result = ParsedFormula::new(&mut BufReader::new(test_str.as_bytes()), None)?;
     Ok(BDD::<usize>::from(result.eval()))
