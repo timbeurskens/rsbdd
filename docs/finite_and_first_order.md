@@ -36,6 +36,11 @@ A construct that is evaluated as in finite mode may not apply a predicate define
 proof, such as `forall x # [p(x)] = 1` with a rule for `p`. Finite mode matches the rules syntactically, while in a
 proof `x` may be any element. `--prove` rejects these with the error `... applies a rule to a variable`.
 
+For the same reason, these constructs may not tell a variable of the proof apart from another term by its name, as in
+`forall x # [x = A] = 0` or `forall x # exists p(_) # p(x) & -p(A)`, where `x` may be `A`. Names such as `A` and `B`
+are distinct in these constructs, so they may not compare names either if the formula has an equation outside them that
+may equate the names, as in `A = B => [A = B] = 0`. `--prove` rejects both with an error.
+
 ## How `--prove` reads the rules
 
 - **Term rules.** A term rule `l -> r` is the equation `l = r` for all values of its variables.
@@ -78,6 +83,9 @@ unequal, and constructors are injective.
 - Equations of the formula are read in first-order logic, so the formula may equate any terms.
   `(forall x # mul(x, x) = e) => ...` assumes that `mul(x, x)` and `e` are equal, and does not contradict unique
   names.
+- If the formula assumes an equation with a universal variable as an operand, no axioms of unique names are added, as the
+  equation may equate any names: `(forall x, y # x = y) => (p(A) => -p(B))` is not a theorem, as it is false in a
+  domain with one element for which `p` holds.
 - If the term rules cannot be completed, no axioms of unique names are added.
 
 ## Constructs evaluated as in finite mode

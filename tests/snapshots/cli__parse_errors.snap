@@ -6,49 +6,49 @@ $ rsbdd -t --evaluate=
 status: 1
 --- stdout
 --- stderr
-Error: Unexpected EOF
+Error: unexpected end of input at line 1, column 1
 
 $ rsbdd -t --evaluate=a &
 status: 1
 --- stdout
 --- stderr
-Error: Unexpected EOF
+Error: unexpected end of input at line 1, column 4
 
 $ rsbdd -t --evaluate=&
 status: 1
 --- stdout
 --- stderr
-Error: Unexpected token And
+Error: unexpected token `&` at line 1, column 1
 
 $ rsbdd -t --evaluate=(a
 status: 1
 --- stdout
 --- stderr
-Error: Expected CloseParen, got Some(Eof)
+Error: expected `)`, found end of input at line 1, column 3
 
 $ rsbdd -t --evaluate=a)
 status: 1
 --- stdout
 --- stderr
-Error: Expected Eof, got Some(CloseParen)
+Error: expected end of input, found `)` at line 1, column 2
 
 $ rsbdd -t --evaluate=a b
 status: 1
 --- stdout
 --- stderr
-Error: Expected Eof, got Some(Ident(NamedSymbol { name: "b", id: 1 }))
+Error: expected end of input, found identifier `b` at line 1, column 3
 
 $ rsbdd -t --evaluate=[a, b
 status: 1
 --- stdout
 --- stderr
-Error: Expected CloseSquare, got Some(Eof)
+Error: expected `]`, found end of input at line 1, column 6
 
 $ rsbdd -t --evaluate=[a] = 
 status: 1
 --- stdout
 --- stderr
-Error: Expected number, got Some(Eof)
+Error: expected a number, found end of input at line 1, column 7
 
 $ rsbdd -t --evaluate=exists # a
 status: 10
@@ -63,4 +63,4 @@ $ rsbdd -t --evaluate=if a then b
 status: 1
 --- stdout
 --- stderr
-Error: Expected Else, got Some(Eof)
+Error: expected `else`, found end of input at line 1, column 12

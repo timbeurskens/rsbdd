@@ -2,9 +2,7 @@ use std::cell::RefCell;
 use std::fmt::Display;
 use std::io;
 use std::io::BufRead;
-use std::iter::Peekable;
 use std::rc::Rc;
-use std::slice::Iter;
 use std::string::String;
 use std::vec::Vec;
 
@@ -72,6 +70,55 @@ pub enum SymbolicBDDToken {
 /// (`examples/einstein.txt`), and solving large groups first creates large intermediate results (`examples/sudoku.txt`).
 /// Values from 8 to 16 perform similarly on the examples.
 const MAX_GROUP_OPERANDS: usize = 8;
+
+impl Display for SymbolicBDDToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ident(symbol) => write!(f, "identifier `{}`", symbol.name),
+            Self::Countable(value) => write!(f, "number `{value}`"),
+            Self::Reference(name) => write!(f, "reference `{name}`"),
+            Self::And => f.write_str("`&`"),
+            Self::Or => f.write_str("`|`"),
+            Self::Not => f.write_str("negation (`-` or `not`)"),
+            Self::Xor => f.write_str("`^`"),
+            Self::Nor => f.write_str("`nor`"),
+            Self::Nand => f.write_str("`nand`"),
+            Self::Implies => f.write_str("`=>`"),
+            Self::Rewrite => f.write_str("`->`"),
+            Self::ImpliesInv => f.write_str("`<=`"),
+            Self::Iff => f.write_str("`<=>`"),
+            Self::If => f.write_str("`if`"),
+            Self::Then => f.write_str("`then`"),
+            Self::Else => f.write_str("`else`"),
+            Self::Exists => f.write_str("`exists`"),
+            Self::Forall => f.write_str("`forall`"),
+            Self::Induct => f.write_str("`induct`"),
+            Self::Sum => f.write_str("`sum`"),
+            Self::Eq => f.write_str("`=`"),
+            Self::Geq => f.write_str("`>=`"),
+            Self::Gt => f.write_str("`>`"),
+            Self::Lt => f.write_str("`<`"),
+            Self::OpenParen => f.write_str("`(`"),
+            Self::CloseParen => f.write_str("`)`"),
+            Self::OpenSquare => f.write_str("`[`"),
+            Self::CloseSquare => f.write_str("`]`"),
+            Self::Comma => f.write_str("`,`"),
+            Self::False => f.write_str("`false`"),
+            Self::True => f.write_str("`true`"),
+            Self::LFP => f.write_str("`lfp`"),
+            Self::GFP => f.write_str("`gfp`"),
+            Self::Hash => f.write_str("`#`"),
+            Self::Let => f.write_str("`let`"),
+            Self::Assign => f.write_str("`:=`"),
+            Self::Colon => f.write_str("`:`"),
+            Self::Type => f.write_str("`type`"),
+            Self::Bool => f.write_str("`bool`"),
+            Self::Pi => f.write_str("`pi`"),
+            Self::Semicolon => f.write_str("`;`"),
+            Self::Eof => f.write_str("end of input"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryOperator {
@@ -337,7 +384,51 @@ pub enum ReferenceContents {
     BDD(BDD<NamedSymbol>),
 }
 
-type TokenReader<'a> = Peekable<Iter<'a, SymbolicBDDToken>>;
+#[derive(Debug, Clone, Copy)]
+struct SourcePosition {
+    line: usize,
+    column: usize,
+}
+
+/// The parser's cursor also remembers where the most recently inspected token came from.
+/// Parser errors are created at the point where a token is inspected, so this gives the
+/// top-level parser a reliable source location without threading a position through every rule.
+struct TokenReader<'a> {
+    tokens: &'a [SymbolicBDDToken],
+    positions: &'a [SourcePosition],
+    index: usize,
+    last_access_position: Option<SourcePosition>,
+}
+
+impl<'a> TokenReader<'a> {
+    const fn new(tokens: &'a [SymbolicBDDToken], positions: &'a [SourcePosition]) -> Self {
+        Self {
+            tokens,
+            positions,
+            index: 0,
+            last_access_position: None,
+        }
+    }
+
+    fn peek(&mut self) -> Option<&'a SymbolicBDDToken> {
+        self.last_access_position = self.positions.get(self.index).copied();
+        self.tokens.get(self.index)
+    }
+
+    fn next(&mut self) -> Option<&'a SymbolicBDDToken> {
+        let token = self.peek();
+        if token.is_some() {
+            self.index += 1;
+        }
+        token
+    }
+
+    fn position(&self) -> SourcePosition {
+        self.last_access_position
+            .or_else(|| self.positions.get(self.index).copied())
+            .unwrap_or(SourcePosition { line: 1, column: 1 })
+    }
+}
 
 impl ParsedFormula {
     /// Check the declarations, and that declared symbols are applied to arguments of their declared types
@@ -506,13 +597,24 @@ impl ParsedFormula {
         contents: &mut dyn BufRead,
         variable_ordering: Option<Vec<NamedSymbol>>,
     ) -> io::Result<Self> {
-        let tokens = SymbolicBDD::tokenize(contents, variable_ordering)?;
+        let (tokens, positions) =
+            SymbolicBDD::tokenize_with_positions(contents, variable_ordering)?;
 
         let mut vars: Vec<NamedSymbol> = Self::extract_vars(&tokens);
         vars.sort_by_key(|a| a.id);
 
-        let (definitions, signatures, formula) =
-            SymbolicBDD::parse_formula(&mut tokens.iter().peekable())?;
+        let mut token_reader = TokenReader::new(&tokens, &positions);
+        let (definitions, signatures, formula) = SymbolicBDD::parse_formula(&mut token_reader)
+            .map_err(|error| {
+                let position = token_reader.position();
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{} at line {}, column {}",
+                        error, position.line, position.column
+                    ),
+                )
+            })?;
 
         let n = vars.len();
         let result = Self {
@@ -958,12 +1060,13 @@ impl SymbolicBDD {
             Some(SymbolicBDDToken::LFP) => Self::parse_fixed_point(tokens, false),
             Some(SymbolicBDDToken::If) => Self::parse_ite(tokens),
             Some(SymbolicBDDToken::Sum) => Self::parse_summation(tokens),
-            None | Some(SymbolicBDDToken::Eof) => {
-                Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF"))
-            }
+            None | Some(SymbolicBDDToken::Eof) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected end of input",
+            )),
             Some(other) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Unexpected token {:?}", other),
+                format!("unexpected token {other}"),
             )),
         }
     }
@@ -1144,7 +1247,7 @@ impl SymbolicBDD {
             Some(SymbolicBDDToken::Countable(n)) => Ok(*n),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Expected number, got {:?}", other),
+                format!("expected a number, found {}", found_token(other)),
             )),
         }
     }
@@ -1161,7 +1264,10 @@ impl SymbolicBDD {
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Expected countable operator, got {:?}", other),
+                    format!(
+                        "expected a comparison operator, found {}",
+                        found_token(other)
+                    ),
                 ));
             }
         };
@@ -1182,7 +1288,7 @@ impl SymbolicBDD {
             Some(SymbolicBDDToken::Ident(var)) => Ok(var.clone()),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Expected variable, got {:?}", other),
+                format!("expected an identifier, found {}", found_token(other)),
             )),
         }
     }
@@ -1192,7 +1298,7 @@ impl SymbolicBDD {
             Some(SymbolicBDDToken::Reference(name)) => Ok(name.clone()),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Expected reference, got {:?}", other),
+                format!("expected a reference, found {}", found_token(other)),
             )),
         }
     }
@@ -1359,8 +1465,19 @@ impl SymbolicBDD {
         contents: &mut dyn BufRead,
         variable_ordering: Option<Vec<NamedSymbol>>,
     ) -> io::Result<Vec<SymbolicBDDToken>> {
+        Self::tokenize_with_positions(contents, variable_ordering).map(|(tokens, _)| tokens)
+    }
+
+    fn tokenize_with_positions(
+        contents: &mut dyn BufRead,
+        variable_ordering: Option<Vec<NamedSymbol>>,
+    ) -> io::Result<(Vec<SymbolicBDDToken>, Vec<SourcePosition>)> {
         let mut src: String = String::new();
         let mut result = Vec::new();
+        let mut positions = Vec::new();
+        let mut source_cursor = 0;
+        let mut line = 1;
+        let mut column = 1;
 
         let mut variable_indexes: FxHashMap<String, usize> = FxHashMap::default();
         let mut definitions: FxHashSet<String> = FxHashSet::default();
@@ -1378,6 +1495,10 @@ impl SymbolicBDD {
         contents.read_to_string(&mut src)?;
 
         for c in TOKENIZER.captures_iter(src.as_str()) {
+            let capture = c.get(0).expect("tokenizer capture has a full match");
+            advance_source_location(&src[source_cursor..capture.start()], &mut line, &mut column);
+            let token_position = SourcePosition { line, column };
+
             if let Some(symbol) = c.name("symbol") {
                 match symbol.as_str() {
                     "&" | "*" => result.push(SymbolicBDDToken::And),
@@ -1406,11 +1527,15 @@ impl SymbolicBDD {
                             let name = name.clone();
                             definitions.remove(&name);
                             result.pop();
+                            let name_position = positions
+                                .pop()
+                                .expect("a reference token has a source position");
                             result.push(SymbolicBDDToken::Ident(ident(
                                 &name,
                                 &mut variable_indexes,
                                 &mut var_id_counter,
                             )));
+                            positions.push(name_position);
                         }
                         result.push(if symbol.as_str() == ":" {
                             SymbolicBDDToken::Colon
@@ -1422,7 +1547,12 @@ impl SymbolicBDD {
                     _ => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("Unknown symbol: {}", symbol.as_str()),
+                            format!(
+                                "unknown symbol `{}` at line {}, column {}",
+                                symbol.as_str(),
+                                token_position.line,
+                                token_position.column
+                            ),
                         ));
                     }
                 }
@@ -1475,16 +1605,40 @@ impl SymbolicBDD {
             } else if c.name("comment").is_some() {
                 // ignore comments
             } else {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown token"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unknown token at line {}, column {}",
+                        token_position.line, token_position.column
+                    ),
+                ));
             }
+
+            while positions.len() < result.len() {
+                positions.push(token_position);
+            }
+            advance_source_location(&src[capture.start()..capture.end()], &mut line, &mut column);
+            source_cursor = capture.end();
         }
 
         // force-insert EOF if not exists
         if result.last() != Some(&SymbolicBDDToken::Eof) {
             result.push(SymbolicBDDToken::Eof);
+            positions.push(SourcePosition { line, column });
         }
 
-        Ok(result)
+        Ok((result, positions))
+    }
+}
+
+fn advance_source_location(fragment: &str, line: &mut usize, column: &mut usize) {
+    for character in fragment.chars() {
+        if character == '\n' {
+            *line += 1;
+            *column = 1;
+        } else {
+            *column += 1;
+        }
     }
 }
 
@@ -1518,28 +1672,37 @@ const fn binary_operator(token: &SymbolicBDDToken) -> Option<(BinaryOperator, u8
 }
 
 fn expect(token: SymbolicBDDToken, tokens: &mut TokenReader) -> io::Result<()> {
-    match &tokens.next() {
-        &Some(t) if *t == token => Ok(()),
-        t => Err(io::Error::new(
+    match tokens.next() {
+        Some(found) if found == &token => Ok(()),
+        found => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Expected {:?}, got {:?}", token, t),
+            format!("expected {token}, found {}", found_token(found)),
         )),
     }
 }
 
 fn eat(token: SymbolicBDDToken, tokens: &mut TokenReader) -> bool {
-    tokens.next_if(|t| **t == token).is_some()
+    if tokens.peek().is_some_and(|found| *found == token) {
+        tokens.next();
+        true
+    } else {
+        false
+    }
 }
 
 fn check(token: SymbolicBDDToken, tokens: &mut TokenReader) -> io::Result<()> {
     match tokens.peek() {
-        Some(&t) if *t == token => Ok(()),
-        t => Err(io::Error::new(
+        Some(found) if *found == token => Ok(()),
+        found => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "Checked for {:?}, got {:?}; No capture condition available",
-                token, t
-            ),
+            format!("expected {token}, found {}", found_token(found)),
         )),
+    }
+}
+
+fn found_token(token: Option<&SymbolicBDDToken>) -> String {
+    match token {
+        None | Some(SymbolicBDDToken::Eof) => "end of input".to_string(),
+        Some(token) => token.to_string(),
     }
 }

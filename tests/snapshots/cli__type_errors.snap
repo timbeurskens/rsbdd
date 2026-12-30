@@ -48,16 +48,16 @@ $ rsbdd -t --evaluate=let a: type; let a: type; true
 status: 1
 --- stdout
 --- stderr
-Error: a is declared twice
+Error: a is declared twice at line 1, column 21
 
 $ rsbdd -t --evaluate=let type: type; true
 status: 1
 --- stdout
 --- stderr
-Error: Expected reference, got Some(Type)
+Error: expected a reference, found `type` at line 1, column 5
 
 $ rsbdd -t --evaluate=exists p(_): bool # p(a)
 status: 1
 --- stdout
 --- stderr
-Error: Expected variable, got Some(Bool)
+Error: expected an identifier, found `bool` at line 1, column 14
