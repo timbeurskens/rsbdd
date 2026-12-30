@@ -145,7 +145,7 @@ theorem
   of its variables, and the rules of a predicate are its definition (Clark completion): an application holds if and
   only if some rule matches, and the right-hand side of every matching rule holds. The rest of the formula is the
   goal.
-- Distinct names are distinct elements (unique names), unless an equation of the formula relates them. See
+- Distinct names are distinct elements (unique names), unless an equation of the formula may equate them. See
   [Finite mode and first-order proofs](finite_and_first_order.md#unique-names).
 - Names that are not bound by a quantifier are constants, so a goal holds for every value of them. Boolean variables
   are propositions, and a quantifier over a boolean variable ranges over `true` and `false`.
