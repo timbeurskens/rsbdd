@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -64,14 +65,16 @@ struct Scope {
 /// some rule matches it, and the right-hand side of every matching rule holds. If the term rules can be completed,
 /// the function symbols that are not defined by a term rule are constructors: distinct constructors are unequal and
 /// constructors are injective. Symbols in an equation of the formula are not constructors, as the formula may equate
-/// them. Counting, fixed points and atom quantifiers are evaluated as in finite mode by the
-/// rewriter and the BDD, whose nodes become definitions, and `induct` proves an equation that becomes an axiom.
+/// them, and no symbol is a constructor if the formula equates a variable. Counting, fixed points and atom quantifiers are
+/// evaluated as in finite mode by the rewriter and the BDD, whose nodes become definitions, and `induct` proves an
+/// equation that becomes an axiom.
 ///
 /// The remaining formula is the goal: its negation is Skolemized and converted to clauses together with the axioms,
 /// and the formula is proven if the clauses derive the empty clause. If they do not, a finite model of the clauses is a
-/// countermodel. A predicate `p(..)` is the equation `p(..) = true`, so all inferences are on equations. The
-/// inferences are restricted by the lexicographic path order of the completion, and clauses are simplified by
-/// demodulation with oriented unit equations, and by tautology deletion and subsumption.
+/// countermodel. A predicate `p(..)` is the equation `p(..) = true`, so all inferences are on equations. Terms and truth
+/// values are different sorts: a variable never stands for `p(..)` or `true`, and `p(..)` is only replaced by `true`
+/// where it is an atom. The inferences are restricted by the lexicographic path order of the completion, and clauses are
+/// simplified by demodulation with oriented unit equations, and by tautology deletion and subsumption.
 pub struct Prover {
     clauses: Vec<Clause>,
     variables: FxHashSet<NamedSymbol>,
@@ -168,6 +171,7 @@ impl Prover {
             let definition = prover.completion(&p, n, &rules);
             prover.input(&definition, true, "definition")?;
         }
+        let names = prover.clauses.len();
         if let Some(completed) = complete(&term_rules) {
             let mut open: FxHashSet<_> =
                 completed.iter().map(|rule| functor(&rule.lhs).0).collect();
@@ -183,6 +187,7 @@ impl Prover {
                 prover.input(&axiom, true, "unique names")?;
             }
         }
+        let names = names..prover.clauses.len();
         // without rules, every variable is typed or untyped by the formula itself, so erasing the guards of
         // monotonic types is sound
         let goal = if no_rules && erasable(&goal) {
@@ -197,6 +202,10 @@ impl Prover {
         prover.witnessing = witnesses;
         prover.input(&goal, false, GOAL)?;
         prover.witnessing = false;
+        let before = prover.clauses.len();
+        prover.check_unique_names(names)?;
+        // the clauses of the rules, without the axioms that were removed
+        let axioms = axioms - (before - prover.clauses.len());
 
         let mut ranks = FxHashMap::default();
         rank(&prover.top, &[], &mut ranks);
@@ -270,6 +279,40 @@ impl Prover {
             xs,
             Box::new(SymbolicBDD::binop(BinaryOperator::Iff, atom, body)),
         )
+    }
+
+    /// Remove the axioms of unique names if the negated goal has an equation with a variable as an operand, such as
+    /// `forall x # x = A`, which may equate any names. An equation without such a variable only equates terms with
+    /// symbols that are not constructors.
+    ///
+    /// The constructs evaluated as in finite mode assume that names are unique without these axioms, so they are not
+    /// supported if they compare names and the negated goal has any equation.
+    fn check_unique_names(&mut self, axioms: Range<usize>) -> io::Result<()> {
+        let is_variable = |clause: &Clause, t: &DomainConstant| matches!(t, DomainConstant::Terminal(v) if clause.vars.contains(v));
+        let equations: Vec<_> = self.clauses[axioms.end..]
+            .iter()
+            .filter(|clause| clause.origin == GOAL)
+            .flat_map(|clause| clause.literals.iter().map(move |l| (clause, l)))
+            .filter(|(_, l)| l.positive && !self.is_atom(l))
+            .collect();
+        if self.rewriter.compared_names() && !equations.is_empty() {
+            return Err(invalid(
+                "the formula has an equation that may equate the names compared by counting, a fixed point or an atom \
+                 quantifier, which is not supported in a first-order proof",
+            ));
+        }
+        if equations
+            .iter()
+            .any(|(clause, l)| is_variable(clause, &l.l) || is_variable(clause, &l.r))
+        {
+            self.clauses.drain(axioms);
+        }
+        Ok(())
+    }
+
+    /// Whether a literal is a predicate `p(..) = true` instead of an equation between terms
+    fn is_atom(&self, literal: &Literal) -> bool {
+        literal.r == self.top
     }
 
     /// The axioms of unique names for constructors: distinct constructors are unequal, and constructors are injective
@@ -482,6 +525,8 @@ impl Prover {
             )));
         }
         let mut finite = self.finite.clone();
+        self.rewriter
+            .set_unknowns(scope.terms.values().map(|t| functor(t).0));
         let mut ground = self.rewriter.expand(f, &scope.terms)?;
         for (v, value) in &scope.booleans {
             let value = if *value {
@@ -821,8 +866,9 @@ impl Prover {
         let mut used = Vec::new();
         let mut changed = false;
         for literal in &self.clauses[c].literals {
-            let l = demodulate(&literal.l, demodulators, &mut used);
-            let r = demodulate(&literal.r, demodulators, &mut used);
+            let atom = self.is_atom(literal);
+            let l = self.demodulate(&literal.l, atom, demodulators, &mut used);
+            let r = self.demodulate(&literal.r, false, demodulators, &mut used);
             changed |= l != literal.l || r != literal.r;
             let simplified = Literal {
                 positive: literal.positive,
@@ -859,6 +905,43 @@ impl Prover {
         (!active.iter().any(|&a| self.subsumes(a, c))).then_some(c)
     }
 
+    /// Rewrite a term, or the atom of a predicate, to normal form with the demodulators, collecting the clauses of the
+    /// demodulators that were used. A demodulator `p(..) -> true` only rewrites an atom.
+    fn demodulate(
+        &self,
+        t: &DomainConstant,
+        atom: bool,
+        demodulators: &[(Rule, usize)],
+        used: &mut Vec<usize>,
+    ) -> DomainConstant {
+        let mut t = t.clone();
+        'rewrite: loop {
+            for (rule, clause) in demodulators {
+                let s = if rule.rhs != SymbolicBDD::from_term(&self.top) {
+                    // a term which grows too large is not simplified, as deleting its clause would be unsound
+                    let Ok(s) = normalize(&t, std::slice::from_ref(rule)) else {
+                        continue;
+                    };
+                    s
+                } else if atom
+                    && match_pattern(&rule.lhs, &t, &rule.vars, &mut Substitution::default())
+                {
+                    self.top.clone()
+                } else {
+                    continue;
+                };
+                if s != t {
+                    t = s;
+                    if !used.contains(clause) {
+                        used.push(*clause);
+                    }
+                    continue 'rewrite;
+                }
+            }
+            return t;
+        }
+    }
+
     /// An oriented unit equation of a clause as a rewrite rule
     fn demodulator(&self, c: usize) -> Option<Rule> {
         let clause = &self.clauses[c];
@@ -881,6 +964,7 @@ impl Prover {
     /// Whether an instance of the literals of clause `a` is contained in the literals of clause `b`, as multisets
     fn subsumes(&self, a: usize, b: usize) -> bool {
         fn extend(
+            top: &DomainConstant,
             pattern: &[Literal],
             target: &[Literal],
             used: &mut Vec<usize>,
@@ -894,6 +978,7 @@ impl Prover {
                 let t = &target[k];
                 !used.contains(&k)
                     && t.positive == first.positive
+                    && (t.r == *top) == (first.r == *top)
                     && [(&first.l, &first.r), (&first.r, &first.l)]
                         .into_iter()
                         .any(|(l, r)| {
@@ -901,7 +986,7 @@ impl Prover {
                             used.push(k);
                             let found = match_pattern(l, &t.l, vars, &mut sigma)
                                 && match_pattern(r, &t.r, vars, &mut sigma)
-                                && extend(rest, target, used, vars, &sigma);
+                                && extend(top, rest, target, used, vars, &sigma);
                             used.pop();
                             found
                         })
@@ -910,6 +995,7 @@ impl Prover {
         let (a, b) = (&self.clauses[a], &self.clauses[b]);
         a.literals.len() <= b.literals.len()
             && extend(
+                &self.top,
                 &a.literals,
                 &b.literals,
                 &mut Vec::new(),
@@ -981,6 +1067,7 @@ impl Prover {
                             let predicate = path.is_empty() && *other == self.top;
                             if matches!(u, DomainConstant::Terminal(v) if vars.contains(v))
                                 || *u == self.top
+                                || (*t == self.top && !predicate)
                                 || (predicate
                                     && matches!(s, DomainConstant::Terminal(v) if vars.contains(v)))
                             {
@@ -1056,7 +1143,7 @@ impl Prover {
                 continue;
             }
             for (j, b) in clause.literals.iter().enumerate() {
-                if j == i || !b.positive {
+                if j == i || !b.positive || self.is_atom(a) != self.is_atom(b) {
                     continue;
                 }
                 for (s, t) in [(&a.l, &a.r), (&a.r, &a.l)] {
@@ -1158,30 +1245,6 @@ impl Prover {
                 }
             })
             .join(" | ")
-    }
-}
-
-/// Rewrite a term to normal form with the demodulators, collecting the clauses of the demodulators that were used
-fn demodulate(
-    t: &DomainConstant,
-    demodulators: &[(Rule, usize)],
-    used: &mut Vec<usize>,
-) -> DomainConstant {
-    let mut t = t.clone();
-    'rewrite: loop {
-        for (rule, clause) in demodulators {
-            // a term which grows too large is not simplified, as deleting its clause would be unsound
-            if let Ok(s) = normalize(&t, std::slice::from_ref(rule))
-                && s != t
-            {
-                t = s;
-                if !used.contains(clause) {
-                    used.push(*clause);
-                }
-                continue 'rewrite;
-            }
-        }
-        return t;
     }
 }
 

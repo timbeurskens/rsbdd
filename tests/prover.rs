@@ -178,3 +178,216 @@ fn test_types() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// A term variable ranges over the elements of the domain, so it never stands for `true` or an atom `p(..)`
+#[test]
+fn test_variables_are_not_truth_values() -> io::Result<()> {
+    for formula in [
+        "(forall y, z # y = z) & p(A) => p(A)",
+        "(forall y # y = A) & p(A) => p(B)",
+        "(forall x, y # x = y) => (p(A) <=> p(B))",
+    ] {
+        assert!(is_theorem(formula)?, "{formula}");
+    }
+    for formula in [
+        "(forall x, y, z # (x = z) | (y = x) | p(y)) & (forall y # -p(y) | -p(y)) => false",
+        "(forall x, y # x = y) => (a => b)",
+        // two propositions that are true are not equal names
+        "a & b => a = b",
+    ] {
+        assert!(is_not_theorem(formula)?, "{formula}");
+    }
+    Ok(())
+}
+
+/// Distinct names may be equal if the formula has an equation that holds for every element
+#[test]
+fn test_unique_names() -> io::Result<()> {
+    for formula in [
+        "(forall x, y # x = y) => (p(A) => -p(B))",
+        "(forall x # x = C) => (p(A) => -p(B))",
+        "(forall x # f(x) = x & f(x) = C) => (p(A) => -p(B))",
+        // the axioms `![X,Y]: X = Y` and `p(a)` with the conjecture `~p(b)` in TPTP
+        "((forall x, y # x = y) & p(a)) => -p(b)",
+    ] {
+        assert!(is_not_theorem(formula)?, "{formula}");
+    }
+    for formula in [
+        "p(A) -> true; -p(B)",
+        "p(A) -> true; (exists x # x = C) & -p(B)",
+        "p(A) -> true; (forall x # x = C) => p(B)",
+    ] {
+        assert!(is_theorem(formula)?, "{formula}");
+    }
+    Ok(())
+}
+
+/// Counting, fixed points and atom quantifiers compare terms by name, so they may not compare a variable of the proof,
+/// or names that an equation of the formula may identify
+#[test]
+fn test_comparisons_by_name() -> io::Result<()> {
+    for formula in [
+        "forall x # [x = A] = 0",
+        "forall x # [f(x) = f(A)] = 0",
+        "forall x # (lfp X # x = A | X) <=> false",
+        "forall x # exists p(_) # p(x) & -p(A)",
+        "forall x # exists p(A) # p(A) & -p(x)",
+        "sum x # p(x) -> [x = A] = 1; p(A)",
+        "A = B => [A = B] = 0",
+        "A = B => exists p(_) # p(A) & -p(B)",
+        "p(A) -> true; A = B => [p(B)] = 0",
+        "(forall x, y # x = y) => [A = B] = 0",
+    ] {
+        assert!(prove(formula).is_err(), "{formula}");
+    }
+    for formula in [
+        "[A = B] = 0",
+        "forall x # [x = x] = 1",
+        "forall x # [q(x, A) = q(x, A)] = 1",
+        "forall x # exists p(_) # p(x)",
+        "forall x # exists p(x, _) # p(x, A) & -p(x, B)",
+        "forall x # [p(x), p(A)] = 1 => (p(x) ^ p(A))",
+        "A = B => (forall x # [p(x)] = 1 => p(x))",
+    ] {
+        assert!(is_theorem(formula)?, "{formula}");
+    }
+    Ok(())
+}
+
+/// A formula over the predicate `p`, the constants `A` and `B` and the variables `x0, x1, ..`
+enum Formula {
+    P(usize),
+    Equal(usize, usize),
+    Not(Box<Self>),
+    Binary(&'static str, Box<Self>, Box<Self>),
+    Quantifier(bool, usize, Box<Self>),
+}
+
+impl Formula {
+    /// The names of the terms: the constants, followed by the variables
+    const TERMS: [&'static str; 5] = ["A", "B", "x0", "x1", "x2"];
+
+    /// The number of equations in the formula
+    fn equations(&self) -> usize {
+        match self {
+            Self::P(_) => 0,
+            Self::Equal(..) => 1,
+            Self::Not(f) | Self::Quantifier(_, _, f) => f.equations(),
+            Self::Binary(_, l, r) => l.equations() + r.equations(),
+        }
+    }
+
+    /// A formula in which the variables `x0, .., x(bound - 1)` are bound, from a generator of numbers below `n`
+    fn random(next: &mut impl FnMut(usize) -> usize, bound: usize, depth: usize) -> Self {
+        let choice = if depth == 0 { next(2) } else { next(7) };
+        match choice {
+            0 => Self::P(next(2 + bound)),
+            1 => Self::Equal(next(2 + bound), next(2 + bound)),
+            2 => Self::Not(Box::new(Self::random(next, bound, depth - 1))),
+            3 | 4 if bound < Self::TERMS.len() - 2 => Self::Quantifier(
+                next(2) == 0,
+                bound,
+                Box::new(Self::random(next, bound + 1, depth - 1)),
+            ),
+            _ => Self::Binary(
+                ["&", "|", "=>", "<=>"][next(4)],
+                Box::new(Self::random(next, bound, depth - 1)),
+                Box::new(Self::random(next, bound, depth - 1)),
+            ),
+        }
+    }
+
+    /// The truth value over the domain `0..n`, where `p` holds for the bits of `p`
+    fn holds(&self, n: usize, p: usize, values: &mut [usize; 5]) -> bool {
+        match self {
+            Self::P(t) => p >> values[*t] & 1 == 1,
+            Self::Equal(l, r) => values[*l] == values[*r],
+            Self::Not(f) => !f.holds(n, p, values),
+            Self::Binary(op, l, r) => {
+                let (l, r) = (l.holds(n, p, values), r.holds(n, p, values));
+                match *op {
+                    "&" => l && r,
+                    "|" => l || r,
+                    "=>" => !l || r,
+                    _ => l == r,
+                }
+            }
+            Self::Quantifier(forall, x, f) => {
+                let mut instance = |i| {
+                    values[2 + x] = i;
+                    f.holds(n, p, values)
+                };
+                if *forall {
+                    (0..n).all(&mut instance)
+                } else {
+                    (0..n).any(&mut instance)
+                }
+            }
+        }
+    }
+
+    /// Whether the formula holds in every model. With one unary predicate, two constants and three variables, only
+    /// the constants and up to three other elements inside and outside `p` can be told apart.
+    fn valid(&self) -> bool {
+        (1..=8).all(|n| {
+            // elements are interchangeable, so `p` holds for the first `k` elements
+            (0..=n).all(|k| {
+                (0..n).all(|a| (0..n).all(|b| self.holds(n, (1 << k) - 1, &mut [a, b, 0, 0, 0])))
+            })
+        })
+    }
+}
+
+impl std::fmt::Display for Formula {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::P(t) => write!(f, "p({})", Self::TERMS[*t]),
+            Self::Equal(l, r) => write!(f, "({} = {})", Self::TERMS[*l], Self::TERMS[*r]),
+            Self::Not(g) => write!(f, "-({g})"),
+            Self::Binary(op, l, r) => write!(f, "({l} {op} {r})"),
+            Self::Quantifier(forall, x, g) => {
+                let q = if *forall { "forall" } else { "exists" };
+                write!(f, "({q} x{x} # {g})")
+            }
+        }
+    }
+}
+
+/// The verdicts of random formulas agree with an enumeration of their models. Formulas with more than one equation are
+/// skipped, as the search does not terminate on some of them, such as `(forall x # x = A | x = B) => p(B)`.
+#[test]
+fn test_random_formulas() -> io::Result<()> {
+    let mut state = 1_u64;
+    let mut next = |n: usize| {
+        // xorshift64 (Marsaglia, 2003)
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % n
+    };
+    let (mut theorems, mut others) = (0, 0);
+    for _ in 0..1500 {
+        // implications with quantified premises give more theorems than formulas of a random shape
+        let formula = Formula::Binary(
+            "=>",
+            Box::new(Formula::Quantifier(
+                true,
+                0,
+                Box::new(Formula::random(&mut next, 1, 3)),
+            )),
+            Box::new(Formula::random(&mut next, 0, 3)),
+        );
+        if formula.equations() > 1 {
+            continue;
+        }
+        match (prove(&formula.to_string())?, formula.valid()) {
+            (Outcome::Proven(..), true) => theorems += 1,
+            (Outcome::Disproven(_), false) => others += 1,
+            (Outcome::Proven(..), false) => panic!("{formula} is not a theorem"),
+            (Outcome::Disproven(_), true) => panic!("{formula} is a theorem"),
+            (Outcome::Unknown, _) => panic!("no verdict of {formula}"),
+        }
+    }
+    assert!(theorems > 100 && others > 100, "{theorems}, {others}");
+    Ok(())
+}

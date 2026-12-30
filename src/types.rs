@@ -323,6 +323,11 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
+            // a loop, as long lists of constraints would overflow the stack
+            SymbolicBDD::BinaryOp(op, _, _) => f
+                .operands(*op)
+                .into_iter()
+                .try_for_each(|c| self.formula(c)),
             other => other
                 .children()
                 .into_iter()

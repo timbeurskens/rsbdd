@@ -67,6 +67,10 @@ fn test_long_lists() -> io::Result<()> {
     let same = |operator: &str| vec!["a"; 100_000].join(operator);
     assert!(evaluate(&same(" ^ "))?.is_false());
     assert!(evaluate(&same(" <=> "))?.is_true());
+    // the type checker and the rewriter also visit every constraint
+    let constraints = "(x | -y) & ".repeat(50_000);
+    assert!(evaluate(&format!("let a: type; let c: a; {constraints} -x & y"))?.is_false());
+    assert!(evaluate(&format!("(p(A) -> x) & {constraints} -p(A) & x"))?.is_false());
     Ok(())
 }
 
@@ -144,7 +148,12 @@ fn test_prover_memory_limit() -> io::Result<()> {
 
 #[test]
 fn test_contradictory_rules() -> io::Result<()> {
-    for formula in ["p(A) -> -p(A); p(A)", "p(A) -> -p(A); q(B)"] {
+    for formula in [
+        "p(A) -> -p(A); p(A)",
+        "p(A) -> -p(A); q(B)",
+        // the names of the rules are not unique, as the goal equates them
+        "p(A) -> -p(A); f(B) -> C; -(forall x # x = A) | p(A)",
+    ] {
         let error = prove(formula, None).err().map(|e| e.to_string());
         assert!(
             error.is_some_and(|e| e.contains("contradict each other")),
