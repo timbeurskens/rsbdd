@@ -3,8 +3,8 @@
 This chapter builds on [Theorem proving](theorem_proving.md) and
 [Finite mode and first-order proofs](finite_and_first_order.md).
 
-The [TPTP library](https://tptp.org) (v9.3.1) has 164 problems in its puzzle domain, PUZ. This chapter describes how
-`rsbdd --prove` does on the 150 problems in first-order form (`fof`) or clause normal form (`cnf`), and which
+The [TPTP library](https://tptp.org) (v10.0.1) has 259 problems in its puzzle domain, PUZ. This chapter describes how
+`rsbdd --prove` does on the 148 problems in first-order form (`fof`) or clause normal form (`cnf`), and which
 limitations of rsbdd keep it from solving the others. The remaining problems are higher-order (`thf`) or typed
 (`tff`). `tptp2rsbdd` translates the typed problems without arithmetic into rsbdd's [types](syntax.md#types), but
 they are not part of the results below.
@@ -47,20 +47,23 @@ The translation:
   and distinct objects `"..."` the prefix `d_`, with an axiom that the distinct objects are pairwise unequal.
 
 As the axioms are part of the formula, the constants of a problem are not covered by the axioms of unique names
-unless they are only used in terms (see [Unique names](finite_and_first_order.md#unique-names)).
+unless they are only used in terms (see [Unique names](finite_and_first_order.md#unique-names)). TPTP does not assume
+unique names, but the axioms do not change the result: they are left out if an equation of the problem has a universal
+variable as an operand, and other equations only equate terms with symbols that the axioms do not cover.
 
 ## Results
 
 | TPTP status                                    | Problems | `theorem` | `not a theorem` | No answer in 30 s |
 |------------------------------------------------|---------:|----------:|----------------:|------------------:|
-| Theorem or Unsatisfiable                       |      101 |        68 |               0 |                33 |
-| Satisfiable, CounterSatisfiable or Unknown     |       49 |         0 |              13 |                36 |
+| Theorem or Unsatisfiable                       |      104 |        70 |               0 |                34 |
+| Satisfiable, CounterSatisfiable or Unknown     |       44 |         0 |              13 |                31 |
 
-There were no wrong answers. Of the 68 proofs, 63 took under 5 seconds (with eight problems running in parallel).
+There were no wrong answers. Of the 70 proofs, 67 took under 5 seconds (with four problems running in
+parallel, each limited to 3.5 GB of memory).
 
 ## Provable problems without a proof
 
-The 33 provable problems without a proof fall into four groups.
+The 34 provable problems without a proof are PUZ164, described [below](#puz164-a-loop-from-0-to-0), and four groups.
 
 **Finite puzzles in clause form.** Who owns the zebra? (PUZ010), The houses (PUZ017), The jobs puzzle (PUZ019) and
 4 queens (PUZ034-1.004) are finite assignment problems. The clause form encodes "every value belongs to exactly one
@@ -69,7 +72,7 @@ These puzzles are solved immediately in finite mode, where the BDD solver handle
 states the counting constraints directly; see [einstein.txt](../examples/einstein.txt),
 [jobs.txt](../examples/jobs.txt) and [4_queens.txt](../examples/4_queens.txt).
 
-**Search through states.** Quo vadis (PUZ039, PUZ042, PUZ050), the Rubik's cube (PUZ037-3) and the Towers of Hanoi
+**Search through states.** Quo vadis (PUZ039-10, PUZ041, PUZ050, PUZ051), the Rubik's cube (PUZ037-3) and the Towers of Hanoi
 with k discs (PUZ056-2.k, PUZ056-10.k) encode a state as a term and a move as a clause, and the proof is a long
 chain of moves. Each step needs an inference between the current state and a move clause. As the prover has no term
 indexing, every inference scans all clauses, and the chains are too long. PUZ056-1, the Tower of Hanoi with three
@@ -87,14 +90,14 @@ the Wumpus world (PUZ077), Leo the liar (PUZ078) and the symmetry of N queens (P
 ## Satisfiable problems
 
 `--prove` proves theorems, but it cannot show that a set of axioms has a model. On a satisfiable problem the best it
-can do is `not a theorem`, after it has saturated the clauses. This happened for 13 of the 49 problems, all of them
+can do is `not a theorem`, after it has saturated the clauses. This happened for 13 of the 44 problems, all of them
 small. The others are:
 
 - Sudokus (PUZ065 to PUZ072, PUZ079, PUZ080, PUZ138): finding the solution is a model search, which finite mode
   does well; see [sudoku.txt](../examples/sudoku.txt). With an atom quantifier, `--prove` proves that a solution
   exists, as the BDD solver decides the quantifier, and `--witness` prints the solution; see
   [fol/sudoku.txt](../examples/fol/sudoku.txt).
-- Unreachable states (Quo vadis PUZ041, PUZ048, PUZ049, PUZ051, PUZ059, the Rubik's cube PUZ052, PUZ053, the
+- Unreachable states (Quo vadis PUZ048, PUZ049, PUZ059, the Rubik's cube PUZ052, PUZ053, the
   fifteen-puzzle PUZ055 and the Tower of Hanoi PUZ057, PUZ058): showing that no sequence of moves reaches a state
   needs an invariant or a finite model of the axioms. Saturation with superposition does not terminate on these.
 - Coverings of the mutilated checkerboard (PUZ015), The interns (PUZ018-2), 3 queens (PUZ034-1.003) and the

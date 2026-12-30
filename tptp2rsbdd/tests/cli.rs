@@ -41,6 +41,13 @@ fn test_puzzles() {
     }
 }
 
+/// TPTP does not assume that distinct constants are unequal
+#[test]
+fn test_unique_names() {
+    let formula = translate("tests/data/one_element.p");
+    assert!(!is_theorem(&formula), "{formula}");
+}
+
 fn is_identifier(word: &str) -> bool {
     let tokens = SymbolicBDD::tokenize(&mut Cursor::new(word), None).expect("tokenize error");
     matches!(tokens.first(), Some(SymbolicBDDToken::Ident(_)))
