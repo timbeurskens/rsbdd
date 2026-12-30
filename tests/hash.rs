@@ -127,3 +127,25 @@ fn test_duplicates() {
         }
     }
 }
+
+#[test]
+fn test_equal_bdds_from_different_environments_are_the_same_key() {
+    let (e1, e2) = (BDDEnv::new(), BDDEnv::new());
+    // give the same variables and nodes different ids in both environments
+    e2.and(e2.var(9), e2.var(8));
+
+    let formula = |e: &BDDEnv<usize>| {
+        let pairs: Vec<_> = (0..6).map(|i| e.xor(e.var(i), e.var(i + 1))).collect();
+        e.exn(&pairs, 2)
+    };
+    let (a, b) = (formula(&e1), formula(&e2));
+    assert_eq!(a, b);
+
+    let map: FxHashMap<_, _> = [(a, 1), (e1.var(0), 2), (e1.mk_const(true), 3)]
+        .into_iter()
+        .collect();
+    assert_eq!(map.get(&b), Some(&1));
+    assert_eq!(map.get(&e2.var(0)), Some(&2));
+    assert_eq!(map.get(&e2.mk_const(true)), Some(&3));
+    assert_eq!(map.get(&e2.var(1)), None);
+}

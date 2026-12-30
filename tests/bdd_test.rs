@@ -616,3 +616,35 @@ fn test_basic_syntax_1() {
 
     println!("{:#?}\n{:#?}\n{:#?}", e1, e2, e3);
 }
+
+#[test]
+fn test_infer() {
+    let e = BDDEnv::new();
+    let (a, b) = (e.var(0), e.var(1));
+
+    assert_eq!(e.infer(b.clone(), 1), (true, true));
+    assert_eq!(e.infer(e.not(b.clone()), 1), (true, false));
+    assert_eq!(e.infer(e.or(a.clone(), b.clone()), 1), (false, false));
+
+    let a_and_not_b = e.and(a, e.not(b));
+    assert_eq!(e.infer(a_and_not_b.clone(), 0), (true, true));
+    assert_eq!(e.infer(a_and_not_b.clone(), 1), (true, false));
+    assert_eq!(e.infer(a_and_not_b, 2), (false, false));
+
+    assert_eq!(e.infer(e.mk_const(true), 0), (false, false));
+    assert_eq!(e.infer(e.mk_const(false), 0), (true, true));
+}
+
+#[test]
+#[should_panic(expected = "different environment")]
+fn test_and_rejects_other_environment() {
+    let (e1, e2) = (BDDEnv::new(), BDDEnv::new());
+    e1.and(e1.var(0), e2.var(5));
+}
+
+#[test]
+#[should_panic(expected = "different environment")]
+fn test_duplicates_rejects_other_environment() {
+    let (e1, e2) = (BDDEnv::<usize>::new(), BDDEnv::new());
+    e1.duplicates(e2.var(5));
+}
