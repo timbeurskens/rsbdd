@@ -1,0 +1,22 @@
+---
+source: tests/cli.rs
+expression: "run_formulas(&[\"forall x # (x | exists x # p(x))\",\n\"forall x # (p(x) | exists x # x & a)\",])"
+---
+$ rsbdd -t --evaluate=forall x # (x | exists x # p(x))
+status: 10
+--- stdout
+| p(x') | *     |
+|-------|-------|
+| False | False |
+| True  | True  |
+--- stderr
+
+$ rsbdd -t --evaluate=forall x # (p(x) | exists x # x & a)
+status: 10
+--- stdout
+| a     | p(x') | *     |
+|-------|-------|-------|
+| False | False | False |
+| False | True  | True  |
+| True  | Any   | True  |
+--- stderr
