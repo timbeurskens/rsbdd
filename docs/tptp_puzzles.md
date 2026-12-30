@@ -47,7 +47,9 @@ The translation:
   and distinct objects `"..."` the prefix `d_`, with an axiom that the distinct objects are pairwise unequal.
 
 As the axioms are part of the formula, the constants of a problem are not covered by the axioms of unique names
-unless they are only used in terms (see [Unique names](finite_and_first_order.md#unique-names)).
+unless they are only used in terms (see [Unique names](finite_and_first_order.md#unique-names)). TPTP does not assume
+unique names, but the axioms do not change the result: they are left out if an equation of the problem has a universal
+variable as an operand, and other equations only equate terms with symbols that the axioms do not cover.
 
 ## Results
 
