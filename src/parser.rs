@@ -67,6 +67,12 @@ pub enum SymbolicBDDToken {
     Eof,
 }
 
+/// Nested applications of an associative operator with at most this many operands are solved before they are combined
+/// with the rest of a list. Combining all operands one by one is slow when a small group is much simpler than its parts
+/// (`examples/einstein.txt`), and solving large groups first creates large intermediate results (`examples/sudoku.txt`).
+/// Values from 8 to 16 perform similarly on the examples.
+const MAX_GROUP_OPERANDS: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryOperator {
     And,
@@ -677,9 +683,9 @@ impl ParsedFormula {
                 };
 
                 // combine the operands of an associative operator one by one from left to right, so every operand
-                // restricts the next
+                // restricts the next, but solve small groups on their own first
                 let operands = if op.is_associative() {
-                    root.operands(*op)
+                    root.operand_groups(*op)
                 } else {
                     vec![l.as_ref(), r.as_ref()]
                 };
@@ -758,6 +764,36 @@ impl SymbolicBDD {
                 Self::BinaryOp(o, l, r) if *o == op => {
                     stack.push(r);
                     stack.push(l);
+                }
+                other => operands.push(other),
+            }
+        }
+        operands
+    }
+
+    /// The operands of nested applications of `op`, from left to right, in which a nested application with at most
+    /// [`MAX_GROUP_OPERANDS`] operands is kept together as a single operand
+    fn operand_groups(&self, op: BinaryOperator) -> Vec<&Self> {
+        let is_group = |f: &Self| {
+            let (mut operands, mut stack) = (0, vec![f]);
+            while let Some(f) = stack.pop() {
+                match f {
+                    Self::BinaryOp(o, l, r) if *o == op => stack.extend([r.as_ref(), l.as_ref()]),
+                    _ => operands += 1,
+                }
+                if operands + stack.len() > MAX_GROUP_OPERANDS {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let (mut operands, mut stack) = (Vec::new(), vec![self]);
+        while let Some(f) = stack.pop() {
+            match f {
+                // the root is always split, as it is the application being evaluated
+                Self::BinaryOp(o, l, r) if *o == op && (std::ptr::eq(f, self) || !is_group(f)) => {
+                    stack.extend([r.as_ref(), l.as_ref()]);
                 }
                 other => operands.push(other),
             }

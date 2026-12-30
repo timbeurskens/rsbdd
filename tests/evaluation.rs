@@ -33,3 +33,29 @@ fn test_nested_definitions_are_solved_once() {
         );
     }
 }
+
+#[test]
+fn test_grouping_of_long_lists_keeps_the_result() {
+    // groups below and above the size that is solved separately, on either side of the operator
+    for op in ["&", "|", "^", "<=>"] {
+        for n in [2, 7, 8, 9, 20] {
+            let list = |range: std::ops::Range<usize>| {
+                range
+                    .map(|i| format!("x{}", i % 11))
+                    .collect::<Vec<_>>()
+                    .join(&format!(" {op} "))
+            };
+            let flat = list(0..3 * n);
+            let (a, b, c) = (list(0..n), list(n..2 * n), list(2 * n..3 * n));
+            for grouped in [
+                format!("({a}) {op} (({b}) {op} ({c}))"),
+                format!("(({a}) {op} ({b})) {op} ({c})"),
+            ] {
+                assert!(
+                    eval(&format!("({flat}) <=> ({grouped})")).is_true(),
+                    "{grouped}"
+                );
+            }
+        }
+    }
+}
