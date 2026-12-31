@@ -26,7 +26,8 @@ has_color(H1, Red)
   rules. If no rule matches, the proposition is false.
 - A proposition that depends on itself, such as `reach(x, y)` below, is the least fixpoint of its rules: the
   smallest interpretation that satisfies them, as in Datalog. Recursion must be positive (not through a negation),
-  like the transformer of a [fixed point](syntax.md#fixed-points); otherwise the computation does not terminate.
+  like the transformer of a [fixed point](syntax.md#fixed-points); a step that is not
+  monotonic is an error.
 
   ```
   edge(A, B) -> true;

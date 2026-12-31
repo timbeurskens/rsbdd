@@ -8,11 +8,19 @@ use crate::NamedSymbol;
 use crate::parser::{
     BinaryOperator, DomainConstant, ParsedFormula, QuantifierType, ReferenceContents, SymbolicBDD,
 };
+use crate::stack::{MAX_DEPTH, too_deep};
 use crate::types::typing_rules;
 
 pub(crate) type Substitution = FxHashMap<NamedSymbol, DomainConstant>;
 type Equation = (Vec<NamedSymbol>, DomainConstant, DomainConstant);
 
+/// Maximum number of symbols written while normalizing a single term, counting `STEP_WORK` for the overhead of a step
+const MAX_WORK: usize = 20_000_000;
+/// Maximum number of symbols in the nested applications of predicate rules
+const MAX_NESTED_SIZE: usize = 5_000_000;
+const STEP_WORK: usize = 16;
+/// Maximum number of symbols in a term
+const MAX_TERM_SIZE: usize = 1_000_000;
 const COMPLETION_STEPS: usize = 1000;
 const LEMMA_DEPTH: usize = 2;
 /// The memory used by a node of a formula, which is boxed and rounded up by the allocator
@@ -122,6 +130,10 @@ pub struct Rewriter {
     // the number of nodes of the ground instances of quantifiers, which may not exceed the memory limit
     ground_nodes: usize,
     node_budget: usize,
+    // the number of symbols of the terms in `expanding`
+    expanding_size: usize,
+    depth: usize,
+    last_applied: Option<NamedSymbol>,
     // the variables and Skolem functions of a first-order proof, whose values may be equal to any other term
     unknowns: FxHashSet<NamedSymbol>,
     // whether terms were told apart by their names
@@ -177,6 +189,9 @@ impl Rewriter {
             expanding: FxHashSet::default(),
             ground_nodes: 0,
             node_budget: parsed.env.memory_limit() / FORMULA_NODE_BYTES,
+            expanding_size: 0,
+            depth: 0,
+            last_applied: None,
             unknowns: FxHashSet::default(),
             compared: false,
         };
@@ -244,6 +259,23 @@ impl Rewriter {
     }
 
     pub(crate) fn expand(
+        &mut self,
+        formula: &SymbolicBDD,
+        theta: &Substitution,
+    ) -> io::Result<SymbolicBDD> {
+        if self.depth == MAX_DEPTH {
+            return Err(self
+                .last_applied
+                .as_ref()
+                .map_or_else(|| invalid(too_deep()), not_terminating));
+        }
+        self.depth += 1;
+        let result = self.expand_formula(formula, theta);
+        self.depth -= 1;
+        result
+    }
+
+    fn expand_formula(
         &mut self,
         formula: &SymbolicBDD,
         theta: &Substitution,
@@ -411,13 +443,22 @@ impl Rewriter {
         {
             return Ok(SymbolicBDD::Var(self.atom(ground)));
         }
-
         if !self.expanding.insert(ground.clone()) {
             if !self.recursive.contains_key(&ground) {
                 let x = self.skolem(&ground);
                 self.recursive.insert(ground.clone(), x);
             }
             return Ok(SymbolicBDD::Var(self.recursive[&ground].clone()));
+        }
+
+        let ground_size = size(&ground);
+        self.expanding_size += ground_size;
+        let outer = self.last_applied.clone();
+        if let DomainConstant::Application(name, _) = &ground {
+            if ground_size > MAX_TERM_SIZE || self.expanding_size > MAX_NESTED_SIZE {
+                return Err(not_terminating(name));
+            }
+            self.last_applied = Some(name.clone());
         }
 
         let mut bodies = Vec::new();
@@ -431,6 +472,8 @@ impl Rewriter {
         }
 
         self.expanding.remove(&ground);
+        self.expanding_size -= ground_size;
+        self.last_applied = outer;
 
         let body = if bodies.is_empty() {
             SymbolicBDD::False
@@ -831,21 +874,25 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+fn not_terminating(name: &NamedSymbol) -> io::Error {
+    invalid(format!(
+        "the rewrite rules for `{name}` do not seem to terminate"
+    ))
+}
+
 pub(crate) fn join(op: BinaryOperator, items: Vec<SymbolicBDD>) -> SymbolicBDD {
     let unit = match op {
         BinaryOperator::Or => SymbolicBDD::False,
         _ => SymbolicBDD::True,
     };
-    items
-        .into_iter()
-        .fold(unit, |acc, item| SymbolicBDD::binop(op, acc, item))
+    SymbolicBDD::combine(items, |l, r| SymbolicBDD::binop(op, l, r)).unwrap_or(unit)
 }
 
 pub(crate) fn term(operand: &SymbolicBDD, theta: &Substitution) -> io::Result<DomainConstant> {
     match operand {
         SymbolicBDD::Var(v) => Ok(subst(&DomainConstant::Terminal(v.clone()), theta)),
         SymbolicBDD::RuleApplication(t) => Ok(subst(t, theta)),
-        other => Err(invalid(format!("expected a term, got {other:?}"))),
+        other => Err(invalid(format!("expected a term, found `{other}`"))),
     }
 }
 
@@ -865,22 +912,51 @@ pub(crate) fn contains(t: &DomainConstant, v: &NamedSymbol) -> bool {
     }
 }
 
-/// Rewrite a term to normal form, innermost first
+/// Rewrite a term to normal form, innermost first. Termination is undecidable, so the rules are assumed not to
+/// terminate if the size or depth of the term, or the amount of work exceeds a limit.
 pub(crate) fn normalize(t: &DomainConstant, rules: &[Rule]) -> io::Result<DomainConstant> {
-    let t = match t {
-        DomainConstant::Application(f, args) => DomainConstant::Application(
-            f.clone(),
-            args.iter()
-                .map(|a| normalize(a, rules))
-                .collect::<io::Result<_>>()?,
-        ),
-        terminal => terminal.clone(),
-    };
-    for rule in rules {
-        let mut sigma = Substitution::default();
-        if match_pattern(&rule.lhs, &t, &rule.vars, &mut sigma) {
-            return normalize(&term(&rule.rhs, &sigma)?, rules);
+    normalize_instance(t, &Substitution::default(), rules, 0, &mut 0)
+}
+
+/// The normal form of an instance of `t`. The values of `theta` are in normal form, so they are not visited again.
+fn normalize_instance(
+    t: &DomainConstant,
+    theta: &Substitution,
+    rules: &[Rule],
+    depth: usize,
+    work: &mut usize,
+) -> io::Result<DomainConstant> {
+    let instance = |t: &DomainConstant, theta: &Substitution, work: &mut usize| match t {
+        DomainConstant::Terminal(_) => Ok(subst(t, theta)),
+        DomainConstant::Application(f, _) if depth > MAX_DEPTH => Err(not_terminating(f)),
+        DomainConstant::Application(f, args) => {
+            let args = args
+                .iter()
+                .map(|a| normalize_instance(a, theta, rules, depth + 1, work))
+                .collect::<io::Result<_>>()?;
+            Ok(DomainConstant::Application(f.clone(), args))
         }
+    };
+
+    let mut t = instance(t, theta, work)?;
+    while let DomainConstant::Application(f, _) = &t {
+        let Some((rule, sigma)) = rules.iter().find_map(|rule| {
+            let mut sigma = Substitution::default();
+            match_pattern(&rule.lhs, &t, &rule.vars, &mut sigma).then_some((rule, sigma))
+        }) else {
+            break;
+        };
+        let SymbolicBDD::RuleApplication(rhs) = &rule.rhs else {
+            // a variable of the rule is bound to a normal form
+            return term(&rule.rhs, &sigma);
+        };
+        let next = instance(rhs, &sigma, work)?;
+        let size = size(&next);
+        *work += size + STEP_WORK;
+        if size > MAX_TERM_SIZE || *work > MAX_WORK {
+            return Err(not_terminating(f));
+        }
+        t = next;
     }
     Ok(t)
 }
