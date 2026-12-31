@@ -1,6 +1,6 @@
 ---
 source: tests/cli.rs
-expression: "run_formulas(&[\"true & false\", \"-(-a)\", \"a & -a\", \"a ^ a\", \"a nand a\",\n\"a nor a\", \"a <= b\", \"a <=> b\", \"if a then b else c\", \"[a, b] = 3\",\n\"[a, b] >= 0\", \"[a, b] < 0\", \"[a, b] > 2\", \"[a, a] = 1\", \"[a] = [b]\",\n\"[a, b] < [c]\", \"[a] > []\", \"exists z # a\", \"exists a, a # a & b\",\n\"forall a # a\", \"forall a # a | -a\", \"nu X # X & a\", \"mu X # X | a\",\n\"mu X # X\", \"nu X # X\", \"{undefined}\", \"\\\"only a comment\\\" a\",\n\"a and b or not c\",])"
+expression: "run_formulas(&[\"true & false\", \"-(-a)\", \"a & -a\", \"a ^ a\", \"a nand a\",\n\"a nor a\", \"a <= b\", \"a <=> b\", \"if a then b else c\", \"[a, b] = 3\",\n\"[a, b] >= 0\", \"[a, b] < 0\", \"[a, b] > 2\", \"[a, a] = 1\", \"[a] = [b]\",\n\"[a, b] < [c]\", \"[a] > []\", \"exists z # a\", \"exists a, a # a & b\",\n\"forall a # a\", \"forall a # a | -a\", \"nu X # X & a\", \"mu X # X | a\",\n\"mu X # X\", \"nu X # X\", \"\\\"only a comment\\\" a\", \"a and b or not c\",])"
 ---
 $ rsbdd -t --evaluate=true & false
 status: 20
@@ -222,14 +222,6 @@ status: 10
 | *     |
 |-------|
 | True  |
---- stderr
-
-$ rsbdd -t --evaluate={undefined}
-status: 20
---- stdout
-| *     |
-|-------|
-| False |
 --- stderr
 
 $ rsbdd -t --evaluate="only a comment" a

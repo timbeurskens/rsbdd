@@ -1,0 +1,19 @@
+---
+source: tests/cli.rs
+expression: "[\"a | (b & -b)\",\n\"a & -b\"].map(|f|\nrun(&[\"-t\", \"-f\", \"true\", \"-o\", ordering, \"-e\", f])).join(\"\\n\")"
+---
+$ rsbdd -t -f true -o tests/data/ordering/unused_variables.txt -e a | (b & -b)
+status: 10
+--- stdout
+| a     | b     | *     |
+|-------|-------|-------|
+| True  | Any   | True  |
+--- stderr
+
+$ rsbdd -t -f true -o tests/data/ordering/unused_variables.txt -e a & -b
+status: 10
+--- stdout
+| a     | b     | *     |
+|-------|-------|-------|
+| True  | False | True  |
+--- stderr

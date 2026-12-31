@@ -8,7 +8,7 @@ use clap::Parser;
 #[clap(author, version, about, long_about = None)]
 struct Args {
     #[clap(value_parser, value_name = "INPUT")]
-    /// The input sudoku file
+    /// The input sudoku file, any character other than 1-9 is a blank cell
     input: Option<PathBuf>,
 
     #[clap(value_parser, value_name = "OUTPUT")]
@@ -33,13 +33,6 @@ fn main() -> io::Result<()> {
     let square = root * root;
     let sep = if args.prove { " &" } else { ";" };
 
-    let mut writer = if let Some(output) = args.output {
-        let file = File::create(output)?;
-        Box::new(BufWriter::new(file)) as Box<dyn Write>
-    } else {
-        Box::new(BufWriter::new(io::stdout())) as Box<dyn Write>
-    };
-
     let mut puzzle_input = String::new();
 
     if let Some(input) = args.input {
@@ -53,6 +46,29 @@ fn main() -> io::Result<()> {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
+
+    // every cell which is not a digit, or 0, is blank
+    let hints: Vec<(usize, usize)> = puzzle_input
+        .chars()
+        .take(square * square)
+        .enumerate()
+        .filter_map(|(i, ch)| ch.to_digit(10).map(|k| (i, k as usize)))
+        .filter(|&(_, k)| k != 0)
+        .collect();
+
+    if let Some((cell, k)) = hints.iter().find(|&&(_, k)| k > square) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("hint {k} in cell {cell} exceeds the largest possible number {square}"),
+        ));
+    }
+
+    let mut writer = if let Some(output) = args.output {
+        let file = File::create(output)?;
+        Box::new(BufWriter::new(file)) as Box<dyn Write>
+    } else {
+        Box::new(BufWriter::new(io::stdout())) as Box<dyn Write>
+    };
 
     writeln!(
         writer,
@@ -99,12 +115,6 @@ fn main() -> io::Result<()> {
         writer,
         "\"sudoku hints: cell(r, c, d) states that the cell in row r and column c contains digit d\""
     )?;
-
-    let hints = puzzle_input
-        .chars()
-        .take(square * square)
-        .enumerate()
-        .filter_map(|(i, ch)| ch.to_digit(10).map(|k| (i, k as usize)));
 
     for (cell, k) in hints {
         let (r, c) = (cell / square + 1, cell % square + 1);

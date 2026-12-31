@@ -1,6 +1,6 @@
 ---
 source: tests/cli.rs
-expression: "run_formulas(&[\"\", \"a &\", \"&\", \"(a\", \"a)\", \"a b\", \"[a, b\", \"[a] = \",\n\"exists # a\", \"if a then b\",])"
+expression: "run_formulas(&[\"\", \"a &\", \"&\", \"(a\", \"a)\", \"a b\", \"[a, b\", \"[a] = \",\n\"exists # a\", \"if a then b\", \"~a\", \"a & @ b\", \"a & \\\"unterminated\", \"-(a b c\",\n\"-[a, b] c d\", \"a & {undefined}\", \"let f := {undefined}; a & f\",\n\"[a] <= 18446744073709551615\", \"[a] > 9223372036854775807\",\n\"let f := a; let g := f; let f := b; g\", \"let g := f; let f := a; g\",\n\"forall x # (x | p(x))\", \"sum x # q(x) -> x; q(A)\",\n\"let d := x; forall x # d | p(x)\",])"
 ---
 $ rsbdd -t --evaluate=
 status: 1
@@ -64,3 +64,87 @@ status: 1
 --- stdout
 --- stderr
 Error: expected `else`, found end of input at line 1, column 12
+
+$ rsbdd -t --evaluate=~a
+status: 1
+--- stdout
+--- stderr
+Error: unexpected character '~' at line 1, column 1
+
+$ rsbdd -t --evaluate=a & @ b
+status: 1
+--- stdout
+--- stderr
+Error: unexpected character '@' at line 1, column 5
+
+$ rsbdd -t --evaluate=a & "unterminated
+status: 1
+--- stdout
+--- stderr
+Error: unexpected character '"' at line 1, column 5
+
+$ rsbdd -t --evaluate=-(a b c
+status: 1
+--- stdout
+--- stderr
+Error: expected `)`, found identifier `b` at line 1, column 5
+
+$ rsbdd -t --evaluate=-[a, b] c d
+status: 1
+--- stdout
+--- stderr
+Error: expected a comparison operator, found identifier `c` at line 1, column 9
+
+$ rsbdd -t --evaluate=a & {undefined}
+status: 1
+--- stdout
+--- stderr
+Error: undefined reference {undefined}
+
+$ rsbdd -t --evaluate=let f := {undefined}; a & f
+status: 1
+--- stdout
+--- stderr
+Error: undefined reference {undefined}
+
+$ rsbdd -t --evaluate=[a] <= 18446744073709551615
+status: 1
+--- stdout
+--- stderr
+Error: the number 18446744073709551615 is too large at line 1, column 8
+
+$ rsbdd -t --evaluate=[a] > 9223372036854775807
+status: 1
+--- stdout
+--- stderr
+Error: the number 9223372036854775807 is too large at line 1, column 7
+
+$ rsbdd -t --evaluate=let f := a; let g := f; let f := b; g
+status: 1
+--- stdout
+--- stderr
+Error: f is defined twice at line 1, column 29
+
+$ rsbdd -t --evaluate=let g := f; let f := a; g
+status: 1
+--- stdout
+--- stderr
+Error: f is used before its definition at line 1, column 19
+
+$ rsbdd -t --evaluate=forall x # (x | p(x))
+status: 1
+--- stdout
+--- stderr
+Error: x is used both as a term and as a boolean variable
+
+$ rsbdd -t --evaluate=sum x # q(x) -> x; q(A)
+status: 1
+--- stdout
+--- stderr
+Error: x is used both as a term and as a boolean variable
+
+$ rsbdd -t --evaluate=let d := x; forall x # d | p(x)
+status: 1
+--- stdout
+--- stderr
+Error: x is used both as a term and as a boolean variable

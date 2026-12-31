@@ -76,6 +76,13 @@ pub(crate) fn split_rules(
             break;
         }
     }
+
+    for rule in rules.iter().filter(|rule| !universe.is_term_rule(rule)) {
+        let mut scope = rule.vars.iter().map(|v| Binder::new(v, true)).collect();
+        check_binders(&rule.rhs, &mut scope)?;
+    }
+    check_binders(&formula, &mut Vec::new())?;
+
     Ok((rules, formula, universe))
 }
 
@@ -695,6 +702,97 @@ fn split(
     }
 }
 
+/// A bound variable, with its uses so far
+struct Binder<'a> {
+    var: &'a NamedSymbol,
+    term: bool,
+    boolean: bool,
+    // the variable of a fixed point is never a term
+    fixed_point: bool,
+}
+
+impl<'a> Binder<'a> {
+    const fn new(var: &'a NamedSymbol, term: bool) -> Self {
+        Self {
+            var,
+            term,
+            boolean: false,
+            fixed_point: false,
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.term && self.boolean {
+            return Err(invalid(format!(
+                "{} is used both as a term and as a boolean variable",
+                self.var
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Check that no bound variable is used both as a term and as a boolean, as it has a single domain
+fn check_binders<'a>(formula: &'a SymbolicBDD, scope: &mut Vec<Binder<'a>>) -> io::Result<()> {
+    fn use_terms(t: &DomainConstant, scope: &mut [Binder]) {
+        match t {
+            DomainConstant::Terminal(v) => {
+                let binder = scope
+                    .iter_mut()
+                    .rev()
+                    .find(|b| b.var == v && !b.fixed_point);
+                if let Some(binder) = binder {
+                    binder.term = true;
+                }
+            }
+            DomainConstant::Application(_, args) => {
+                for arg in args {
+                    use_terms(arg, scope);
+                }
+            }
+        }
+    }
+
+    match formula {
+        SymbolicBDD::Var(v) => {
+            if let Some(binder) = scope.iter_mut().rev().find(|b| b.var == v) {
+                binder.boolean = true;
+                binder.check()?;
+            }
+            return Ok(());
+        }
+        SymbolicBDD::RuleApplication(t) => use_terms(t, scope),
+        SymbolicBDD::BinaryOp(BinaryOperator::Equals, l, r) => {
+            for operand in [l, r] {
+                match operand.as_ref() {
+                    SymbolicBDD::Var(v) => use_terms(&DomainConstant::Terminal(v.clone()), scope),
+                    other => check_binders(other, scope)?,
+                }
+            }
+        }
+        SymbolicBDD::Quantifier(_, vars, body) => {
+            let depth = scope.len();
+            scope.extend(vars.iter().map(|v| Binder::new(v, false)));
+            check_binders(body, scope)?;
+            scope.drain(depth..).try_for_each(|b| b.check())?;
+        }
+        SymbolicBDD::FixedPoint(v, _, body) => {
+            scope.push(Binder {
+                fixed_point: true,
+                ..Binder::new(v, false)
+            });
+            check_binders(body, scope)?;
+            scope.pop();
+        }
+        other => {
+            for child in other.children() {
+                check_binders(child, scope)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn occurs_as_term(formula: &SymbolicBDD, v: &NamedSymbol) -> bool {
     match formula {
         SymbolicBDD::RuleApplication(t) => contains(t, v),
@@ -705,6 +803,7 @@ pub(crate) fn occurs_as_term(formula: &SymbolicBDD, v: &NamedSymbol) -> bool {
         {
             true
         }
+        SymbolicBDD::Quantifier(_, vars, _) if vars.contains(v) => false,
         other => other.children().into_iter().any(|c| occurs_as_term(c, v)),
     }
 }
