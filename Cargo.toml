@@ -17,7 +17,7 @@ members = [
 default-members = ["."]
 
 [workspace.package]
-version = "0.28.0"
+version = "0.29.0"
 authors = ["Tim Beurskens <timbeurskens.97@gmail.com>"]
 edition = "2024"
 
