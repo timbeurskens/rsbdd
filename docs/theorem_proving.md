@@ -20,8 +20,8 @@ plus(suc(_0), suc(_0)) = suc(suc(_0))
 - If the term rules form a convergent (terminating and confluent) rewrite system, two terms are equal in the
   equational theory of the rules if and only if their normal forms are identical (Knuth & Bendix, 1970; Baader &
   Nipkow, *Term Rewriting and All That*, 1998). A theorem is proven if the formula evaluates to `true`.
-- The rules are [completed](#completion) if possible. Otherwise convergence is not checked: a non-terminating system
-  does not terminate, and the result of a non-confluent system depends on the order of the rules.
+- The rules are [completed](#completion) if possible. Otherwise convergence is not checked: a system
+  that does not seem to terminate is an error, and the result of a non-confluent system depends on the order of the rules.
 - Quantifiers range over the normal forms of the ground terms in the formula and an arbitrary constant. The theorem
   `forall x # plus(x, _0) = x` is therefore not proven by rewriting, as `plus(x', _0)` cannot be rewritten. Use
   `induct` for a proof for all values.
@@ -65,8 +65,8 @@ mul(x, inv(x)) = e
   for every value of `x`, like the Skolem constant Prover9 introduces when denying the goal.
 - A completed rule set has equational semantics: with `f(a) -> b; f(a) -> c`, both `f(a) = b` and `f(a) = c` hold.
 - If completion fails, because a derived equation cannot be oriented or completion does not finish within 1000 steps,
-  the rules are used as given. A given rule that does not terminate, such as `f(x, y) -> f(y, x)`, still does not
-  terminate.
+  the rules are used as given. A given rule that does not terminate, such as `f(x, y) -> f(y, x)`, is then an
+  error: rewriting stops when a term takes too many steps or grows too large.
 
 See [examples/right_identity.txt](../examples/right_identity.txt), the same problem as
 [examples/in_progress/right-identity.prover9.txt](../examples/in_progress/right-identity.prover9.txt) for Prover9.
@@ -160,6 +160,13 @@ theorem
 - The result is `theorem` with the proof (exit status 10) if the empty clause is derived, `not a theorem` (20) if the
   clauses are saturated without it, and `unknown` (30) if no proof is found within 100000 given clauses. As
   first-order validity is undecidable, a formula that is not a theorem may also give `unknown`.
+- With `--timeout <SECONDS>`, the result is also `unknown` if there is no answer after about that time. The first half
+  is for the proof, and the rest for the countermodel below. `--memory-limit <MiB>` ends the search for a proof when
+  the clauses use about that much memory.
+- Rules that contradict each other, such as `p(A) -> -p(A)`, are an error, because every formula would be a theorem.
+  The rules alone are searched for a contradiction for a limited number of steps after a proof, so a contradiction that
+  is hard to find is not reported.
+- Options for the output of the solver, such as `--truthtable` and `--model`, cannot be used with `--prove`.
 - Without a proof, the BDD searches for a countermodel: a model of the clauses of the axioms and the negated goal over
   the domain `e1, .., en` for `n` from 1 up to 16, as Mace4 does (McCune, 2003). Every ground atom and every value of
   a function is a boolean variable, and a function has exactly one value for every argument. Every ground instance of

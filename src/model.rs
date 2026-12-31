@@ -1,5 +1,6 @@
 use std::fmt;
 use std::rc::Rc;
+use std::time::Instant;
 
 use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,16 +43,28 @@ impl fmt::Display for Model {
     }
 }
 
+/// Whether a time limit has passed
+pub(crate) fn is_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 /// A model of clauses over the smallest domain that has one, searched up to `MODEL_SIZE` elements or until a domain
-/// needs more than `NODE_BUDGET` BDD nodes or `SEARCH_BUDGET` decisions
-pub(crate) fn find_model(clauses: &[Clause], top: &DomainConstant) -> Option<Model> {
+/// needs more than `NODE_BUDGET` BDD nodes or `SEARCH_BUDGET` decisions, or the deadline has passed
+pub(crate) fn find_model(
+    clauses: &[Clause],
+    top: &DomainConstant,
+    deadline: Option<Instant>,
+) -> Option<Model> {
     for n in 1..=MODEL_SIZE {
-        let mut search = Search::new(n, top);
+        let mut search = Search::new(n, top, deadline);
         if let Some(model) = search.model(clauses) {
             return Some(model);
         }
         search.env.gc();
-        if search.env.size() > NODE_BUDGET || search.decisions > SEARCH_BUDGET {
+        if search.env.size() > NODE_BUDGET
+            || search.decisions > SEARCH_BUDGET
+            || is_expired(deadline)
+        {
             break;
         }
     }
@@ -86,10 +99,11 @@ struct Search<'a> {
     // the constraints in which every variable occurs
     occurs: Vec<Vec<usize>>,
     decisions: usize,
+    deadline: Option<Instant>,
 }
 
 impl<'a> Search<'a> {
-    fn new(n: usize, top: &'a DomainConstant) -> Self {
+    fn new(n: usize, top: &'a DomainConstant, deadline: Option<Instant>) -> Self {
         let env = BDDEnv::new();
         Self {
             n,
@@ -101,6 +115,7 @@ impl<'a> Search<'a> {
             constraints: Vec::new(),
             occurs: Vec::new(),
             decisions: 0,
+            deadline,
         }
     }
 
@@ -111,7 +126,9 @@ impl<'a> Search<'a> {
                 let mut vars = clause.vars.clone();
                 let mut tuple = tuple;
                 let assumed = self.env.mk_const(false);
-                if !self.flatten(&clause.literals, &mut vars, &mut tuple, assumed) {
+                if is_expired(self.deadline)
+                    || !self.flatten(&clause.literals, &mut vars, &mut tuple, assumed)
+                {
                     return None;
                 }
             }
@@ -185,7 +202,7 @@ impl<'a> Search<'a> {
         };
 
         self.decisions += 1;
-        if self.decisions > SEARCH_BUDGET {
+        if self.decisions > SEARCH_BUDGET || is_expired(self.deadline) {
             return None;
         }
         let mdn = self.variables[v].args().iter().copied().chain(mdn).max();
@@ -204,6 +221,9 @@ impl<'a> Search<'a> {
             let units = vec![(v, value)];
             if let Some(values) = self.solve(constraints.clone(), values.clone(), units, mdn) {
                 return Some(values);
+            }
+            if is_expired(self.deadline) {
+                return None;
             }
         }
         None

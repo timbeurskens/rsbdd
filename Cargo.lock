@@ -1971,6 +1971,7 @@ dependencies = [
  "pretty_assertions",
  "regex",
  "rustc-hash",
+ "stacker",
  "wild",
 ]
 

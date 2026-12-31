@@ -2,7 +2,7 @@ use std::cmp::max;
 use std::fmt::Display;
 use std::fs::File;
 use std::io;
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::{BufRead, BufReader, BufWriter, IsTerminal, Write};
 use std::num::NonZeroUsize;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use rsbdd::parser::*;
 use rsbdd::parser_io::*;
 use rsbdd::plot::*;
 use rsbdd::prover::*;
+use rsbdd::stack::with_deep_stack;
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -126,10 +127,18 @@ struct Args {
         value_name = "MiB",
         help_heading = "Solver"
     )]
-    /// Limit the memory used by the solver, nodes exceeding the limit are paged to disk [default: 75% of available memory]
+    /// Limit the memory used by the solver, nodes exceeding the limit are paged to disk. With --prove, answer 'unknown' if the clauses exceed the limit [default: 75% of available memory]
     memory_limit: Option<usize>,
 
-    #[clap(short = 'P', long, help_heading = "Solver")]
+    #[clap(
+        short = 'P',
+        long,
+        conflicts_with_all = [
+            "ordering", "truthtable", "vars", "dot", "parsetree", "rewritten", "export_ordering",
+            "model", "filter", "retain_choices", "benchmark", "plot",
+        ],
+        help_heading = "Solver"
+    )]
     /// Prove the formula in first-order logic by superposition, with the rewrite rules as axioms, and print the proof.
     prove: bool,
 
@@ -137,6 +146,17 @@ struct Args {
     /// With --prove, print a witness of every atom quantifier that is existential in a proven goal: the atoms that are
     /// true in a choice that satisfies an `exists`, or falsifies a `forall` under a negation.
     witness: bool,
+
+    #[clap(
+        short = 'T',
+        long,
+        value_parser,
+        value_name = "SECONDS",
+        requires = "prove",
+        help_heading = "Solver"
+    )]
+    /// With --prove, answer 'unknown' if there is no proof or countermodel after about this many seconds [default: no limit]
+    timeout: Option<u64>,
 }
 
 fn default_memory_limit() -> Option<usize> {
@@ -156,17 +176,37 @@ fn is_stdio(path: &Path) -> bool {
     path.as_os_str() == "-"
 }
 
-fn output(path: &Path) -> anyhow::Result<Box<dyn Write>> {
-    if is_stdio(path) {
-        Ok(Box::new(io::stdout()))
-    } else {
-        let file =
-            File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
-        Ok(Box::new(file))
+/// Write to stdout with a buffer. A closed pipe, such as in `rsbdd .. | head`, ends the output and is not an error.
+fn print_with(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    match write(&mut stdout).and_then(|()| stdout.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+            // drop the remaining output without writing it
+            let _ = stdout.into_parts();
+            Ok(())
+        }
+        result => result,
     }
 }
 
+/// Write to a file, or to stdout for the path '-'
+fn output(path: &Path, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> anyhow::Result<()> {
+    if is_stdio(path) {
+        return Ok(print_with(write)?);
+    }
+    let file = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let mut file = BufWriter::new(file);
+    write(&mut file)
+        .and_then(|()| file.flush())
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
 fn main() -> anyhow::Result<ExitCode> {
+    // formulas may be nested deeply, and are traversed, printed and dropped recursively
+    with_deep_stack(run)
+}
+
+fn run() -> anyhow::Result<ExitCode> {
     let wild_args = wild::args_os();
     let args_in = argfile::expand_args_from(wild_args, argfile::parse_fromfile, argfile::PREFIX)?;
     let mut args = Args::parse_from(args_in);
@@ -204,60 +244,57 @@ fn main() -> anyhow::Result<ExitCode> {
         let file = File::open(&ord_filename)
             .with_context(|| format!("cannot open {}", ord_filename.display()))?;
         let mut contents = Box::new(BufReader::new(file)) as Box<dyn BufRead>;
-        let tokens = SymbolicBDD::tokenize(&mut contents, None)?;
+        let tokens = SymbolicBDD::tokenize(&mut contents, None)
+            .with_context(|| format!("cannot read the ordering {}", ord_filename.display()))?;
         let vars = ParsedFormula::extract_vars(&tokens);
         Some(vars)
     } else {
         None
     };
 
-    if args.prove {
-        let parsed = ParsedFormula::parse(Rc::new(BDDEnv::new()), &mut reader, None)?;
-        parsed.check_references()?;
-        let (message, status) = match Prover::prove(&parsed, args.witness)? {
-            Outcome::Proven(proof, witnesses) => {
-                for line in proof {
-                    println!("{line}");
-                }
-                if args.witness {
-                    for witness in witnesses {
-                        println!("witness: {}", witness.iter().join(", "));
-                    }
-                }
-                ("theorem", 10)
-            }
-            Outcome::Disproven(model) => {
-                if let Some(model) = model {
-                    println!("{model}");
-                }
-                ("not a theorem", 20)
-            }
-            Outcome::Unknown => ("unknown", 30),
-        };
-        println!("{message}");
-        return Ok(ExitCode::from(status));
-    }
-
     // the limit is set before parsing, as it bounds the ground instances of the quantifiers as well
     let env = Rc::new(BDDEnv::new());
     if let Some(limit) = args
         .memory_limit
-        .map(|mb| mb * 1024 * 1024)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
         .or_else(default_memory_limit)
     {
         env.set_memory_limit(limit);
     }
+
+    if args.prove {
+        let parsed = ParsedFormula::parse(env, &mut reader, None)?;
+        parsed.check_references()?;
+        let outcome =
+            Prover::prove_within(&parsed, args.witness, args.timeout.map(Duration::from_secs))?;
+        let (mut lines, message, status) = match outcome {
+            Outcome::Proven(mut lines, witnesses) => {
+                let witnesses = witnesses.iter().map(|w| w.iter().join(", "));
+                lines.extend(witnesses.map(|w| format!("witness: {w}")));
+                (lines, "theorem", 10)
+            }
+            Outcome::Disproven(model) => {
+                let lines = model.iter().map(ToString::to_string).collect();
+                (lines, "not a theorem", 20)
+            }
+            Outcome::Unknown => (Vec::new(), "unknown", 30),
+        };
+        lines.push(message.to_string());
+        print_with(|w| lines.iter().try_for_each(|line| writeln!(w, "{line}")))?;
+        return Ok(ExitCode::from(status));
+    }
+
     let mut input_parsed = ParsedFormula::new_with_env(env, &mut reader, pre_variable_ordering)?;
     input_parsed.check_references()?;
 
     if let Some(parsetree_filename) = args.parsetree {
         let graph = SymbolicParseTree::new(&input_parsed.bdd);
 
-        graph.render_dot(&mut output(&parsetree_filename)?)?;
+        output(&parsetree_filename, |mut w| graph.render_dot(&mut w))?;
     }
 
     if let Some(rewritten_filename) = args.rewritten {
-        writeln!(output(&rewritten_filename)?, "{}", input_parsed.bdd)?;
+        output(&rewritten_filename, |w| writeln!(w, "{}", input_parsed.bdd))?;
     }
 
     let mut result = input_parsed.env.mk_const(false);
@@ -273,7 +310,7 @@ fn main() -> anyhow::Result<ExitCode> {
         }
 
         let tick = Instant::now();
-        result = input_parsed.eval();
+        result = input_parsed.try_eval()?;
         exec_times.push(tick.elapsed());
 
         if args.benchmark.is_some() {
@@ -314,9 +351,11 @@ fn main() -> anyhow::Result<ExitCode> {
             .cloned()
             .collect::<Vec<String>>();
 
-        for v in &ordered_variable_names {
-            println!("{}", v);
-        }
+        print_with(|w| {
+            ordered_variable_names
+                .iter()
+                .try_for_each(|v| writeln!(w, "{v}"))
+        })?;
     }
 
     // show truth table
@@ -332,76 +371,88 @@ fn main() -> anyhow::Result<ExitCode> {
     let widths: Vec<usize> = headers.iter().map(|v| max(5, v.len())).collect();
 
     if args.truthtable {
-        print_header(&headers, &widths);
-        print_truth_table_recursive(
-            &result,
-            input_parsed
-                .free_vars
-                .iter()
-                .map(|_| TruthTableEntry::Any)
-                .collect(),
-            filter,
-            &input_parsed,
-            &widths,
-        );
+        print_with(|w| {
+            print_header(w, &headers, &widths)?;
+            print_truth_table_recursive(
+                w,
+                &result,
+                input_parsed
+                    .free_vars
+                    .iter()
+                    .map(|_| TruthTableEntry::Any)
+                    .collect(),
+                filter,
+                &input_parsed,
+                &widths,
+            )
+        })?;
     }
 
     if args.vars {
-        print_true_vars_recursive(
-            &result,
-            input_parsed
-                .free_vars
-                .iter()
-                .map(|_| TruthTableEntry::Any)
-                .collect(),
-            &headers,
-            &input_parsed,
-        );
+        print_with(|w| {
+            print_true_vars_recursive(
+                w,
+                &result,
+                input_parsed
+                    .free_vars
+                    .iter()
+                    .map(|_| TruthTableEntry::Any)
+                    .collect(),
+                &headers,
+                &input_parsed,
+            )
+        })?;
     }
 
     if let Some(dot_filename) = args.dot {
         let graph = BDDGraph::new(&result, filter);
 
-        graph.render_dot(&mut output(&dot_filename)?)?
+        output(&dot_filename, |mut w| graph.render_dot(&mut w))?;
     }
 
     Ok(ExitCode::from(if satisfiable { 10 } else { 20 }))
 }
 
-fn print_sized_line<B, C, D>(labels: &[D], widths: &B, result: &BDD<C>)
+fn print_sized_line<B, C, D>(
+    w: &mut dyn Write,
+    labels: &[D],
+    widths: &B,
+    result: &BDD<C>,
+) -> io::Result<()>
 where
     B: Index<usize, Output = usize>,
     C: BDDSymbol,
     D: Display + Sized,
 {
-    print!("|");
+    write!(w, "|")?;
     let len = labels.len();
     for (i, label) in labels.iter().enumerate() {
-        print!(" {:indent$} |", label, indent = widths[i]);
+        write!(w, " {:indent$} |", label, indent = widths[i])?;
     }
-    println!(
+    writeln!(
+        w,
         " {:indent$} |",
         if result.is_true() { "True" } else { "False" },
         indent = widths[len]
-    );
+    )
 }
 
 // print header
-fn print_header<'a, A, B>(labels: A, widths: B)
+fn print_header<'a, A, B>(w: &mut dyn Write, labels: A, widths: B) -> io::Result<()>
 where
     A: IntoIterator<Item = &'a String>,
     B: IntoIterator<Item = &'a usize>,
 {
-    print!("|");
+    write!(w, "|")?;
     for free_var in labels {
         let len = 1 + max(5, free_var.len());
-        print!(" {:indent$}|", free_var, indent = len);
+        write!(w, " {:indent$}|", free_var, indent = len)?;
     }
-    println!();
+    writeln!(w)?;
     for width in widths {
-        print!("|{:->width$}", "", width = width + 2);
+        write!(w, "|{:->width$}", "", width = width + 2)?;
     }
-    println!("|");
+    writeln!(w, "|")
 }
 
 // compute run-time statistics: minimum, maximum, median, mean, standard-deviation
@@ -472,22 +523,23 @@ fn plot_performance_results(results: &[Duration]) -> anyhow::Result<()> {
 
 // print all variables which can take a 'true' value in the bdd
 fn print_true_vars_recursive(
+    w: &mut dyn Write,
     root: &BDD<NamedSymbol>,
     values: Vec<TruthTableEntry>,
     vars: &[String],
     parsed: &ParsedFormula,
-) {
+) -> io::Result<()> {
     match root.node() {
         Node::Choice(ref l, s, ref r) => {
             // first visit the false subtree
             let mut r_vals = values.clone();
             r_vals[parsed.to_free_index(&s)] = TruthTableEntry::False;
-            print_true_vars_recursive(r, r_vals, vars, parsed);
+            print_true_vars_recursive(w, r, r_vals, vars, parsed)?;
 
             // then visit the true subtree
             let mut l_vals = values;
             l_vals[parsed.to_free_index(&s)] = TruthTableEntry::True;
-            print_true_vars_recursive(l, l_vals, vars, parsed);
+            print_true_vars_recursive(w, l, l_vals, vars, parsed)
         }
         Node::True => {
             let mut vars_str = Vec::new();
@@ -498,20 +550,22 @@ fn print_true_vars_recursive(
                     vars_str.push(vars[i].clone() + "*");
                 }
             }
-            println!("{};", vars_str.join(", "));
+            writeln!(w, "{};", vars_str.join(", "))
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
 // recursively walk through the bdd and assign values to the variables until every permutation is assigned a true or false value
 fn print_truth_table_recursive<A>(
+    w: &mut dyn Write,
     root: &BDD<NamedSymbol>,
     vars: Vec<TruthTableEntry>,
     filter: TruthTableEntry,
     parsed: &ParsedFormula,
     sizes: &A,
-) where
+) -> io::Result<()>
+where
     A: Index<usize, Output = usize>,
 {
     match root.node() {
@@ -519,19 +573,19 @@ fn print_truth_table_recursive<A>(
             // first visit the false subtree
             let mut r_vars = vars.clone();
             r_vars[parsed.to_free_index(&s)] = TruthTableEntry::False;
-            print_truth_table_recursive(r, r_vars, filter, parsed, sizes);
+            print_truth_table_recursive(w, r, r_vars, filter, parsed, sizes)?;
 
             // then visit the true subtree
             let mut l_vars = vars;
             l_vars[parsed.to_free_index(&s)] = TruthTableEntry::True;
-            print_truth_table_recursive(l, l_vars, filter, parsed, sizes);
+            print_truth_table_recursive(w, l, l_vars, filter, parsed, sizes)
         }
         _ if (filter == TruthTableEntry::Any)
             || (filter == TruthTableEntry::True && root.is_true())
             || (filter == TruthTableEntry::False && root.is_false()) =>
         {
-            print_sized_line(&vars, sizes, root);
+            print_sized_line(w, &vars, sizes, root)
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
