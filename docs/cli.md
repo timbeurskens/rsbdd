@@ -125,7 +125,7 @@ Converts a sudoku puzzle into an rsbdd formula
 Usage: sudoku2rsbdd [OPTIONS] [INPUT] [OUTPUT]
 
 Arguments:
-  [INPUT]   The input sudoku file
+  [INPUT]   The input sudoku file, any character other than 1-9 is a blank cell
   [OUTPUT]  The output rsbdd file
 
 Options:

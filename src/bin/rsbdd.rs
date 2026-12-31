@@ -3,6 +3,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::io;
 use std::io::{BufRead, BufReader, BufWriter, IsTerminal, Write};
+use std::num::NonZeroUsize;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -108,7 +109,7 @@ struct Args {
         help_heading = "Benchmarking"
     )]
     /// Repeat the solving process n times for more accurate performance reports.
-    benchmark: Option<usize>,
+    benchmark: Option<NonZeroUsize>,
 
     #[clap(
         short = 'g',
@@ -228,7 +229,7 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     let filter = args.filter.unwrap_or(TruthTableEntry::Any);
 
-    let repeat = args.benchmark.unwrap_or(1);
+    let repeat = args.benchmark.map_or(1, NonZeroUsize::get);
 
     let mut reader = if let Some(inline_str) = &args.evaluate {
         Box::new(BufReader::new(inline_str.as_bytes())) as Box<dyn BufRead>
@@ -263,6 +264,7 @@ fn run() -> anyhow::Result<ExitCode> {
 
     if args.prove {
         let parsed = ParsedFormula::parse(env, &mut reader, None)?;
+        parsed.check_references()?;
         let outcome =
             Prover::prove_within(&parsed, args.witness, args.timeout.map(Duration::from_secs))?;
         let (message, status) = match &outcome {
@@ -291,6 +293,7 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 
     let input_parsed = ParsedFormula::new_with_env(env, &mut reader, pre_variable_ordering)?;
+    input_parsed.check_references()?;
 
     if let Some(parsetree_filename) = args.parsetree {
         let graph = SymbolicParseTree::new(&input_parsed.bdd);
@@ -325,7 +328,7 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 
     // only print performance results when the benchmark flag is available, and more than 1 run has completed
-    if args.benchmark.is_some() && repeat > 0 {
+    if args.benchmark.is_some() {
         print_performance_results(&exec_times);
 
         if args.plot {

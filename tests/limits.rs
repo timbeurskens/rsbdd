@@ -19,7 +19,9 @@ fn prove(formula: &str, time_limit: Option<Duration>) -> io::Result<Outcome> {
 }
 
 fn evaluate(formula: &str) -> io::Result<BDD<NamedSymbol>> {
-    ParsedFormula::new(&mut formula.as_bytes(), None)?.try_eval()
+    let parsed = ParsedFormula::new(&mut formula.as_bytes(), None)?;
+    parsed.check_references()?;
+    parsed.try_eval()
 }
 
 fn error(formula: &str) -> String {
