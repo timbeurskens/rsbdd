@@ -72,6 +72,10 @@ glob.workspace = true
 insta = { workspace = true, features = ["glob"] }
 pretty_assertions.workspace = true
 
+[[example]]
+name = "lights_out"
+test = true
+
 [[bench]]
 name = "solve"
 harness = false

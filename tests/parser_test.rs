@@ -231,13 +231,13 @@ fn test_cliques_file() -> io::Result<()> {
     dbg!(&var_map);
 
     let reference: Vec<(NamedSymbol, (bool, bool))> = vec![
-        (input_parsed.name2var("a").unwrap(), (false, false)),
+        (input_parsed.name2var("a").unwrap(), (true, false)),
         (input_parsed.name2var("f").unwrap(), (true, true)),
         (input_parsed.name2var("g").unwrap(), (true, true)),
-        (input_parsed.name2var("b").unwrap(), (false, false)),
+        (input_parsed.name2var("b").unwrap(), (true, false)),
         (input_parsed.name2var("d").unwrap(), (true, true)),
         (input_parsed.name2var("e").unwrap(), (true, true)),
-        (input_parsed.name2var("c").unwrap(), (false, false)),
+        (input_parsed.name2var("c").unwrap(), (true, false)),
     ];
 
     assert_eq!(var_map, reference);

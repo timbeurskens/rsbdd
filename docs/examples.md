@@ -308,3 +308,17 @@ The BDD, obtained with `rsbdd examples/cheryl.txt -c true -d cheryl.dot`, omits 
 the birthday, leaving a single choice:
 
 ![cheryl bdd](images/cheryl_bdd.svg)
+
+## Example 8: solvable Lights Out boards, using the library
+
+In the Lights Out puzzle, pressing a light toggles it and its direct neighbours. The goal is to switch all lights off, but
+not every board can be solved. [examples/lights_out.rs](../examples/lights_out.rs) finds all solvable 5 by 5 boards from
+Rust. A board is a number with one bit per light, and a `BDDSet` holds the boards reached so far. Starting from the dark
+board, the program adds the result of every press until the set no longer grows:
+
+```
+cargo run --release --example lights_out
+```
+
+The set contains 8,388,608 of the 33,554,432 boards, but is stored in 75 BDD nodes. `contains` then tells whether a
+given board can be solved: a board with all lights on can, and a board with only a corner light on cannot.

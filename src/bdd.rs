@@ -105,9 +105,11 @@ impl<S: BDDSymbol> BDD<S> {
         nodes
     }
 
+    /// A hash identifying this node within its environment.
+    /// Unlike the [`Hash`] implementation, it differs between equal BDDs from different environments.
     pub fn get_hash(&self) -> u64 {
         let mut s = FxHasher::default();
-        self.hash(&mut s);
+        self.id.hash(&mut s);
         s.finish()
     }
 }
@@ -136,9 +138,27 @@ impl<S: BDDSymbol> PartialEq for BDD<S> {
 
 impl<S: BDDSymbol> Eq for BDD<S> {}
 
+/// Number of levels of a [`BDD`] that contribute to its hash
+const HASH_LEVELS: u32 = 4;
+
+/// Equal BDDs from different environments have different ids, so the hash depends on the structure.
+/// Only the top levels are used, to keep hashing cheap for large BDDs.
 impl<S: BDDSymbol> Hash for BDD<S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
+        self.env.hash_levels(self.id, HASH_LEVELS, state);
+    }
+}
+
+impl<S: BDDSymbol> Inner<S> {
+    fn hash_levels<H: Hasher>(&self, id: u32, levels: u32, state: &mut H) {
+        // constants have the same id in every environment
+        id.min(TRUE + 1).hash(state);
+        if id > TRUE && levels > 0 {
+            let n = self.store.node(id);
+            self.vars.borrow()[n.var as usize].hash(state);
+            self.hash_levels(n.hi, levels - 1, state);
+            self.hash_levels(n.lo, levels - 1, state);
+        }
     }
 }
 
@@ -264,8 +284,10 @@ impl<S: BDDSymbol> BDDEnv<S> {
         result
     }
 
+    /// The id of a node in this environment. Ids have no meaning in other environments,
+    /// so a BDD from another environment is rejected.
     fn id(&self, b: &BDD<S>) -> u32 {
-        debug_assert!(
+        assert!(
             Rc::ptr_eq(&self.inner, &b.env),
             "BDD belongs to a different environment"
         );
@@ -305,6 +327,7 @@ impl<S: BDDSymbol> BDDEnv<S> {
     }
 
     pub fn duplicates(&self, root: BDD<S>) -> usize {
+        self.id(&root); // rejects a root from another environment
         let all_nodes = root.node_list();
         let unique_ids = all_nodes.iter().unique_by(|n| n.id).count();
         let unique_nodes = all_nodes
@@ -660,11 +683,14 @@ impl<S: BDDSymbol> BDDEnv<S> {
 
     /// determine whether variable b is always true or false for a given bdd a
     /// returns a tuple (bool, bool) where the first item determines whether b is bound
-    /// the second item determines the truth value for b
+    /// the second item determines the truth value for b, and is false if b is not bound
+    ///
+    /// If a is unsatisfiable, every variable is vacuously bound and the result is (true, true).
     pub fn infer(&self, a: BDD<S>, b: S) -> (bool, bool) {
-        let var = self.var_index(b);
-        let ff = self.wrap(self.implies_id(self.id(&a), self.mk(var, TRUE, FALSE)));
-        (ff.is_const(), ff.is_true())
+        let var = self.var(b);
+        let always_true = self.and(a.clone(), self.not(var.clone())).is_false();
+        let always_false = self.and(a, var).is_false();
+        (always_true || always_false, always_true)
     }
 
     /// retain choice variables only if their truth value changes the bdd
