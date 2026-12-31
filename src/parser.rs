@@ -359,7 +359,7 @@ pub struct ParsedFormula {
     pub vars: Vec<NamedSymbol>,
     // all variables not bound by a quantifier in the parse tree, sorted according to the variable ordering
     pub free_vars: Vec<NamedSymbol>,
-    // lookup table for converting a raw variable to a variable in the 'free' set
+    // lookup table, indexed by variable id, for converting a raw variable to a variable in the 'free' set
     pub raw2free: Vec<Option<usize>>,
     // the parse tree
     pub bdd: SymbolicBDD,
@@ -566,17 +566,14 @@ impl ParsedFormula {
             result.vars.extend(atoms);
         }
 
-        let mut vi = 0;
+        // ids are not contiguous if a custom ordering contains variables which are not in the formula
+        let n = result.vars.iter().map(|v| v.id + 1).max().unwrap_or(0);
+        result.raw2free = vec![None; n];
         for v in &result.vars {
-            result.raw2free.push(if result.var_is_free(&result.bdd, v) {
+            if result.var_is_free(&result.bdd, v) {
+                result.raw2free[v.id] = Some(result.free_vars.len());
                 result.free_vars.push(v.clone());
-                let v_result = vi;
-                vi += 1;
-
-                Some(v_result)
-            } else {
-                None
-            });
+            }
         }
 
         Ok(result)
@@ -607,11 +604,10 @@ impl ParsedFormula {
                 )
             })?;
 
-        let n = vars.len();
         let result = Self {
             vars,
             free_vars: Vec::new(),
-            raw2free: Vec::with_capacity(n),
+            raw2free: Vec::new(),
             bdd: formula,
             env,
             definitions: Default::default(),
@@ -638,6 +634,38 @@ impl ParsedFormula {
             ),
             other => other.children().into_iter().any(|c| self.uses_rewriting(c)),
         }
+    }
+
+    /// Check that every reference used by the formula is defined.
+    ///
+    /// References may be defined after parsing using [`Self::define`], so this is not checked by the parser.
+    /// [`Self::eval`] evaluates an undefined reference to `false`.
+    pub fn check_references(&self) -> io::Result<()> {
+        self.check_references_in(&self.bdd, &mut FxHashSet::default())
+    }
+
+    fn check_references_in(
+        &self,
+        formula: &SymbolicBDD,
+        visited: &mut FxHashSet<String>,
+    ) -> io::Result<()> {
+        if let SymbolicBDD::Reference(name) = formula {
+            return match self.get_definition(name) {
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("undefined reference {{{name}}}"),
+                )),
+                Some(ReferenceContents::Syntax(definition)) if visited.insert(name.clone()) => {
+                    self.check_references_in(&definition, visited)
+                }
+                Some(_) => Ok(()),
+            };
+        }
+
+        formula
+            .children()
+            .into_iter()
+            .try_for_each(|f| self.check_references_in(f, visited))
     }
 
     pub fn eval(&self) -> BDD<NamedSymbol> {
@@ -847,6 +875,7 @@ impl SymbolicBDD {
     ) -> io::Result<(Vec<(String, Self)>, Vec<(NamedSymbol, Signature)>, Self)> {
         let mut definitions = Vec::new();
         let mut signatures = Vec::new();
+        let mut defined = FxHashSet::default();
 
         while eat(SymbolicBDDToken::Let, tokens) {
             if let Some(SymbolicBDDToken::Ident(_)) = tokens.peek() {
@@ -868,6 +897,12 @@ impl SymbolicBDD {
                 }
             } else {
                 let name = Self::parse_reference_name(tokens)?;
+                if !defined.insert(name.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} is defined twice"),
+                    ));
+                }
                 expect(SymbolicBDDToken::Assign, tokens)?;
                 definitions.push((name, Self::parse_sub_formula(tokens)?));
             }
@@ -1168,6 +1203,11 @@ impl SymbolicBDD {
 
     fn parse_countable(tokens: &mut TokenReader) -> io::Result<usize> {
         match tokens.next() {
+            // counts are compared as i64, also after adding one
+            Some(SymbolicBDDToken::Countable(n)) if *n >= i64::MAX as usize => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the number {n} is too large"),
+            )),
             Some(SymbolicBDDToken::Countable(n)) => Ok(*n),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1367,14 +1407,7 @@ impl SymbolicBDD {
     fn parse_negation(tokens: &mut TokenReader) -> io::Result<Self> {
         expect(SymbolicBDDToken::Not, tokens)?;
 
-        let sf = Self::parse_simple_sub_formula(tokens);
-
-        if let Ok(sf_ok) = sf {
-            Ok(Self::Not(Box::new(sf_ok)))
-        } else {
-            // failover if the next part is not a simple formula
-            Ok(Self::Not(Box::new(Self::parse_sub_formula(tokens)?)))
-        }
+        Ok(Self::Not(Box::new(Self::parse_simple_sub_formula(tokens)?)))
     }
 
     fn parse_parentized_formula(tokens: &mut TokenReader) -> io::Result<Self> {
@@ -1417,10 +1450,14 @@ impl SymbolicBDD {
         }
 
         contents.read_to_string(&mut src)?;
+        // the input may be NUL-terminated
+        let src = src.trim_end_matches('\0');
 
-        for c in TOKENIZER.captures_iter(src.as_str()) {
-            let capture = c.get(0).expect("tokenizer capture has a full match");
-            advance_source_location(&src[source_cursor..capture.start()], &mut line, &mut column);
+        for c in TOKENIZER.captures_iter(src) {
+            let capture = c.get_match();
+            let skipped = &src[source_cursor..capture.start()];
+            check_skipped(skipped, line, column)?;
+            advance_source_location(skipped, &mut line, &mut column);
             let token_position = SourcePosition { line, column };
 
             if let Some(symbol) = c.name("symbol") {
@@ -1442,7 +1479,27 @@ impl SymbolicBDD {
                     ")" => result.push(SymbolicBDDToken::CloseParen),
                     "[" => result.push(SymbolicBDDToken::OpenSquare),
                     "]" => result.push(SymbolicBDDToken::CloseSquare),
-                    ":=" => result.push(SymbolicBDDToken::Assign),
+                    ":=" => {
+                        // earlier uses of the name were read as a variable
+                        if let [
+                            tokens @ ..,
+                            SymbolicBDDToken::Let,
+                            SymbolicBDDToken::Reference(name),
+                        ] = result.as_slice()
+                            && variable_indexes.contains_key(name)
+                            && tokens.iter().any(
+                                |t| matches!(t, SymbolicBDDToken::Ident(v) if v.name.as_ref() == name),
+                            )
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "{name} is used before its definition at line {line}, column {column}"
+                                ),
+                            ));
+                        }
+                        result.push(SymbolicBDDToken::Assign);
+                    }
                     ":" | "," => {
                         // `let a, b: A;` declares `a` and `b`, so `a` is not the name of a definition
                         if let [.., SymbolicBDDToken::Let, SymbolicBDDToken::Reference(name)] =
@@ -1545,6 +1602,8 @@ impl SymbolicBDD {
             source_cursor = capture.end();
         }
 
+        check_skipped(&src[source_cursor..], line, column)?;
+
         // force-insert EOF if not exists
         if result.last() != Some(&SymbolicBDDToken::Eof) {
             result.push(SymbolicBDDToken::Eof);
@@ -1593,6 +1652,18 @@ const fn binary_operator(token: &SymbolicBDDToken) -> Option<(BinaryOperator, u8
         SymbolicBDDToken::Eq => Some((BinaryOperator::Equals, 6, false)),
         _ => None,
     }
+}
+
+// only whitespace may be skipped between tokens
+fn check_skipped(skipped: &str, mut line: usize, mut column: usize) -> io::Result<()> {
+    let Some((i, c)) = skipped.char_indices().find(|(_, c)| !c.is_whitespace()) else {
+        return Ok(());
+    };
+    advance_source_location(&skipped[..i], &mut line, &mut column);
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unexpected character {c:?} at line {line}, column {column}"),
+    ))
 }
 
 fn expect(token: SymbolicBDDToken, tokens: &mut TokenReader) -> io::Result<()> {
