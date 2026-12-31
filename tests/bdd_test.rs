@@ -648,3 +648,39 @@ fn test_duplicates_rejects_other_environment() {
     let (e1, e2) = (BDDEnv::<usize>::new(), BDDEnv::new());
     e1.duplicates(e2.var(5));
 }
+
+#[test]
+fn test_xor_and_eq_match_their_definitions() {
+    let e = BDDEnv::new();
+    let (a, b, c) = (e.var(0), e.var(1), e.var(2));
+    let mut operands = vec![e.mk_const(false), e.mk_const(true), a.clone(), b.clone()];
+    operands.extend([
+        e.and(a.clone(), b.clone()),
+        e.or(b.clone(), c.clone()),
+        e.ite(a, c.clone(), b),
+        e.not(c),
+    ]);
+
+    for x in &operands {
+        for y in &operands {
+            let differs = e.or(
+                e.and(x.clone(), e.not(y.clone())),
+                e.and(e.not(x.clone()), y.clone()),
+            );
+            assert_eq!(e.xor(x.clone(), y.clone()), differs);
+            assert_eq!(e.eq(x.clone(), y.clone()), e.not(differs));
+        }
+    }
+}
+
+#[test]
+fn test_shared_nodes_are_visited_once() {
+    // the parity of 64 variables has 2 nodes per variable, but 2^64 paths
+    let e = BDDEnv::new();
+    let parity = (0..64).fold(e.mk_const(false), |acc, v| e.xor(acc, e.var(v)));
+
+    assert_eq!(parity.node_list().len(), 2 * 64 + 1);
+    assert_eq!(e.duplicates(parity.clone()), 0);
+    let retained = e.retain_choice_bottom_up(parity, TruthTableEntry::True);
+    assert!(retained.node_list().len() <= 2 * 64 + 1);
+}

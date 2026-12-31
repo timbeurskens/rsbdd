@@ -65,6 +65,12 @@ pub enum SymbolicBDDToken {
     Eof,
 }
 
+/// Nested applications of an associative operator with at most this many operands are solved before they are combined
+/// with the rest of a list. Combining all operands one by one is slow when a small group is much simpler than its parts
+/// (`examples/einstein.txt`), and solving large groups first creates large intermediate results (`examples/sudoku.txt`).
+/// Values from 8 to 16 perform similarly on the examples.
+const MAX_GROUP_OPERANDS: usize = 8;
+
 impl Display for SymbolicBDDToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -359,7 +365,7 @@ pub struct ParsedFormula {
     pub vars: Vec<NamedSymbol>,
     // all variables not bound by a quantifier in the parse tree, sorted according to the variable ordering
     pub free_vars: Vec<NamedSymbol>,
-    // lookup table for converting a raw variable to a variable in the 'free' set
+    // lookup table, indexed by variable id, for converting a raw variable to a variable in the 'free' set
     pub raw2free: Vec<Option<usize>>,
     // the parse tree
     pub bdd: SymbolicBDD,
@@ -505,6 +511,9 @@ impl ParsedFormula {
             SymbolicBDD::Reference(name) => self.get_definition(name).map_or_else(
                 || formula.clone(),
                 |t| match t {
+                    ReferenceContents::Syntax(_) if !self.var_is_free(formula, var) => {
+                        formula.clone()
+                    }
                     ReferenceContents::Syntax(syntax) => {
                         self.replace_var(&syntax, var, replacement)
                     }
@@ -566,17 +575,14 @@ impl ParsedFormula {
             result.vars.extend(atoms);
         }
 
-        let mut vi = 0;
+        // ids are not contiguous if a custom ordering contains variables which are not in the formula
+        let n = result.vars.iter().map(|v| v.id + 1).max().unwrap_or(0);
+        result.raw2free = vec![None; n];
         for v in &result.vars {
-            result.raw2free.push(if result.var_is_free(&result.bdd, v) {
+            if result.var_is_free(&result.bdd, v) {
+                result.raw2free[v.id] = Some(result.free_vars.len());
                 result.free_vars.push(v.clone());
-                let v_result = vi;
-                vi += 1;
-
-                Some(v_result)
-            } else {
-                None
-            });
+            }
         }
 
         Ok(result)
@@ -607,11 +613,10 @@ impl ParsedFormula {
                 )
             })?;
 
-        let n = vars.len();
         let result = Self {
             vars,
             free_vars: Vec::new(),
-            raw2free: Vec::with_capacity(n),
+            raw2free: Vec::new(),
             bdd: formula,
             env,
             definitions: Default::default(),
@@ -627,45 +632,102 @@ impl ParsedFormula {
     }
 
     fn uses_rewriting(&self, formula: &SymbolicBDD) -> bool {
+        self.uses_rewriting_memo(&mut FxHashSet::default(), formula)
+    }
+
+    fn uses_rewriting_memo(&self, seen: &mut FxHashSet<String>, formula: &SymbolicBDD) -> bool {
         match formula {
             SymbolicBDD::Summation(_, _)
             | SymbolicBDD::RuleApplication(_)
             | SymbolicBDD::AtomQuantifier(_, _, _)
             | SymbolicBDD::BinaryOp(BinaryOperator::Rewrite | BinaryOperator::Equals, _, _) => true,
-            SymbolicBDD::Reference(name) => matches!(
-                self.get_definition(name),
-                Some(ReferenceContents::Syntax(definition)) if self.uses_rewriting(&definition)
-            ),
-            other => other.children().into_iter().any(|c| self.uses_rewriting(c)),
+            SymbolicBDD::Reference(name) => {
+                seen.insert(name.clone())
+                    && matches!(
+                        self.get_definition(name),
+                        Some(ReferenceContents::Syntax(definition)) if self.uses_rewriting_memo(seen, &definition)
+                    )
+            }
+            other => other
+                .children()
+                .into_iter()
+                .any(|c| self.uses_rewriting_memo(seen, c)),
         }
     }
 
+    /// Check that every reference used by the formula is defined.
+    ///
+    /// References may be defined after parsing using [`Self::define`], so this is not checked by the parser.
+    /// [`Self::eval`] evaluates an undefined reference to `false`.
+    pub fn check_references(&self) -> io::Result<()> {
+        self.check_references_in(&self.bdd, &mut FxHashSet::default())
+    }
+
+    fn check_references_in(
+        &self,
+        formula: &SymbolicBDD,
+        visited: &mut FxHashSet<String>,
+    ) -> io::Result<()> {
+        if let SymbolicBDD::Reference(name) = formula {
+            return match self.get_definition(name) {
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("undefined reference {{{name}}}"),
+                )),
+                Some(ReferenceContents::Syntax(definition)) if visited.insert(name.clone()) => {
+                    self.check_references_in(&definition, visited)
+                }
+                Some(_) => Ok(()),
+            };
+        }
+
+        formula
+            .children()
+            .into_iter()
+            .try_for_each(|f| self.check_references_in(f, visited))
+    }
+
     pub fn eval(&self) -> BDD<NamedSymbol> {
-        self.eval_recursive(&self.bdd)
+        self.eval_recursive(&RefCell::default(), &self.bdd)
     }
 
     // check whether a given variable is bound by a quantifier in the formula
     pub fn var_is_free(&self, formula: &SymbolicBDD, var: &NamedSymbol) -> bool {
+        self.var_is_free_memo(&RefCell::default(), formula, var)
+    }
+
+    fn var_is_free_memo(
+        &self,
+        memo: &RefCell<FxHashMap<String, bool>>,
+        formula: &SymbolicBDD,
+        var: &NamedSymbol,
+    ) -> bool {
         match formula {
             SymbolicBDD::Var(v) => v == var,
             SymbolicBDD::Quantifier(_, vars, f) => {
                 if !vars.contains(var) {
-                    self.var_is_free(f, var)
+                    self.var_is_free_memo(memo, f, var)
                 } else {
                     false
                 }
             }
             SymbolicBDD::Ite(a, b, c) => {
-                self.var_is_free(a, var) || self.var_is_free(b, var) || self.var_is_free(c, var)
+                self.var_is_free_memo(memo, a, var)
+                    || self.var_is_free_memo(memo, b, var)
+                    || self.var_is_free_memo(memo, c, var)
             }
-            SymbolicBDD::Not(f) => self.var_is_free(f, var),
-            SymbolicBDD::BinaryOp(_, a, b) => self.var_is_free(a, var) || self.var_is_free(b, var),
-            SymbolicBDD::CountableConst(_, sub, _) => sub.iter().any(|f| self.var_is_free(f, var)),
+            SymbolicBDD::Not(f) => self.var_is_free_memo(memo, f, var),
+            SymbolicBDD::BinaryOp(_, a, b) => {
+                self.var_is_free_memo(memo, a, var) || self.var_is_free_memo(memo, b, var)
+            }
+            SymbolicBDD::CountableConst(_, sub, _) => {
+                sub.iter().any(|f| self.var_is_free_memo(memo, f, var))
+            }
             SymbolicBDD::CountableVariable(_, l, r) => {
-                l.iter().any(|f| self.var_is_free(f, var))
-                    || r.iter().any(|f| self.var_is_free(f, var))
+                l.iter().any(|f| self.var_is_free_memo(memo, f, var))
+                    || r.iter().any(|f| self.var_is_free_memo(memo, f, var))
             }
-            SymbolicBDD::FixedPoint(v, _, f) => v != var && self.var_is_free(f, var),
+            SymbolicBDD::FixedPoint(v, _, f) => v != var && self.var_is_free_memo(memo, f, var),
             SymbolicBDD::Subtree(_t) => unimplemented!(),
             SymbolicBDD::True | SymbolicBDD::False => false,
             SymbolicBDD::Summation(_, _)
@@ -674,33 +736,41 @@ impl ParsedFormula {
                 unreachable!("removed by the rewriter")
             }
             SymbolicBDD::Reference(name) => {
-                self.get_definition(name).map_or_else(
-                    || true,
-                    |f| match f {
-                        ReferenceContents::Syntax(syntax) => self.var_is_free(&syntax, var),
-                        // a bdd is quantifier free by definition
-                        ReferenceContents::BDD(_) => true,
-                    },
-                )
+                if let Some(&result) = memo.borrow().get(name) {
+                    return result;
+                }
+                let result = match self.get_definition(name) {
+                    Some(ReferenceContents::Syntax(syntax)) => {
+                        self.var_is_free_memo(memo, &syntax, var)
+                    }
+                    // a bdd is quantifier free by definition
+                    _ => true,
+                };
+                memo.borrow_mut().insert(name.clone(), result);
+                result
             }
         }
     }
 
-    fn eval_recursive(&self, root: &SymbolicBDD) -> BDD<NamedSymbol> {
+    fn eval_recursive(
+        &self,
+        memo: &RefCell<FxHashMap<String, BDD<NamedSymbol>>>,
+        root: &SymbolicBDD,
+    ) -> BDD<NamedSymbol> {
         match root {
             SymbolicBDD::False => self.env.mk_const(false),
             SymbolicBDD::True => self.env.mk_const(true),
             SymbolicBDD::Var(v) => self.env.var(v.clone()),
-            SymbolicBDD::Not(b) => self.env.not(self.eval_recursive(b)),
+            SymbolicBDD::Not(b) => self.env.not(self.eval_recursive(memo, b)),
             SymbolicBDD::Quantifier(QuantifierType::Exists, v, b) => {
-                self.env.exists(v.clone(), self.eval_recursive(b))
+                self.env.exists(v.clone(), self.eval_recursive(memo, b))
             }
             SymbolicBDD::Quantifier(QuantifierType::Forall, v, b) => {
-                self.env.all(v.clone(), self.eval_recursive(b))
+                self.env.all(v.clone(), self.eval_recursive(memo, b))
             }
             SymbolicBDD::CountableConst(op, bs, n) => {
                 let branches: Vec<BDD<NamedSymbol>> =
-                    bs.iter().map(|b| self.eval_recursive(b)).collect();
+                    bs.iter().map(|b| self.eval_recursive(memo, b)).collect();
 
                 match op {
                     CountableOperator::AtMost => self.env.amn(&branches, *n as i64),
@@ -712,9 +782,9 @@ impl ParsedFormula {
             }
             SymbolicBDD::CountableVariable(op, l, r) => {
                 let l_branches: Vec<BDD<NamedSymbol>> =
-                    l.iter().map(|b| self.eval_recursive(b)).collect();
+                    l.iter().map(|b| self.eval_recursive(memo, b)).collect();
                 let r_branches: Vec<BDD<NamedSymbol>> =
-                    r.iter().map(|b| self.eval_recursive(b)).collect();
+                    r.iter().map(|b| self.eval_recursive(memo, b)).collect();
 
                 match op {
                     CountableOperator::AtMost => self.env.count_leq(&l_branches, &r_branches),
@@ -725,9 +795,9 @@ impl ParsedFormula {
                 }
             }
             SymbolicBDD::Ite(c, t, e) => self.env.ite(
-                self.eval_recursive(c),
-                self.eval_recursive(t),
-                self.eval_recursive(e),
+                self.eval_recursive(memo, c),
+                self.eval_recursive(memo, t),
+                self.eval_recursive(memo, e),
             ),
             SymbolicBDD::BinaryOp(op, l, r) => {
                 let apply = |l, r| match op {
@@ -743,13 +813,13 @@ impl ParsedFormula {
                 };
 
                 // combine the operands of an associative operator one by one from left to right, so every operand
-                // restricts the next
+                // restricts the next, but solve small groups on their own first
                 let operands = if op.is_associative() {
-                    root.operands(*op)
+                    root.operand_groups(*op)
                 } else {
                     vec![l.as_ref(), r.as_ref()]
                 };
-                let mut operands = operands.into_iter().map(|f| self.eval_recursive(f));
+                let mut operands = operands.into_iter().map(|f| self.eval_recursive(memo, f));
                 let first = operands.next().expect("a binary operator has operands");
                 operands.fold(first, apply)
             }
@@ -757,21 +827,25 @@ impl ParsedFormula {
                 let env = &self.env;
 
                 env.fp(env.mk_const(*initial), |x| {
-                    self.eval_recursive(&self.replace_var(
-                        transformer,
-                        var,
-                        &SymbolicBDD::Subtree(x),
-                    ))
+                    self.eval_recursive(
+                        memo,
+                        &self.replace_var(transformer, var, &SymbolicBDD::Subtree(x)),
+                    )
                 })
             }
             SymbolicBDD::Subtree(t) => t.clone(),
-            SymbolicBDD::Reference(name) => self.get_definition(name).map_or_else(
-                || self.env.mk_const(false),
-                |t| match t {
-                    ReferenceContents::Syntax(syntax) => self.eval_recursive(&syntax),
-                    ReferenceContents::BDD(bdd) => bdd,
-                },
-            ),
+            SymbolicBDD::Reference(name) => {
+                if let Some(result) = memo.borrow().get(name) {
+                    return result.clone();
+                }
+                let result = match self.get_definition(name) {
+                    None => self.env.mk_const(false),
+                    Some(ReferenceContents::Syntax(syntax)) => self.eval_recursive(memo, &syntax),
+                    Some(ReferenceContents::BDD(bdd)) => bdd,
+                };
+                memo.borrow_mut().insert(name.clone(), result.clone());
+                result
+            }
             SymbolicBDD::Summation(_, _)
             | SymbolicBDD::RuleApplication(_)
             | SymbolicBDD::AtomQuantifier(_, _, _)
@@ -827,6 +901,36 @@ impl SymbolicBDD {
         operands
     }
 
+    /// The operands of nested applications of `op`, from left to right, in which a nested application with at most
+    /// [`MAX_GROUP_OPERANDS`] operands is kept together as a single operand
+    fn operand_groups(&self, op: BinaryOperator) -> Vec<&Self> {
+        let is_group = |f: &Self| {
+            let (mut operands, mut stack) = (0, vec![f]);
+            while let Some(f) = stack.pop() {
+                match f {
+                    Self::BinaryOp(o, l, r) if *o == op => stack.extend([r.as_ref(), l.as_ref()]),
+                    _ => operands += 1,
+                }
+                if operands + stack.len() > MAX_GROUP_OPERANDS {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let (mut operands, mut stack) = (Vec::new(), vec![self]);
+        while let Some(f) = stack.pop() {
+            match f {
+                // the root is always split, as it is the application being evaluated
+                Self::BinaryOp(o, l, r) if *o == op && (std::ptr::eq(f, self) || !is_group(f)) => {
+                    stack.extend([r.as_ref(), l.as_ref()]);
+                }
+                other => operands.push(other),
+            }
+        }
+        operands
+    }
+
     /// Build `l op r`, folding the constants `true` and `false` for `&`, `|` and `=>`
     pub fn binop(op: BinaryOperator, l: Self, r: Self) -> Self {
         use BinaryOperator::{And, Implies, Or};
@@ -847,6 +951,7 @@ impl SymbolicBDD {
     ) -> io::Result<(Vec<(String, Self)>, Vec<(NamedSymbol, Signature)>, Self)> {
         let mut definitions = Vec::new();
         let mut signatures = Vec::new();
+        let mut defined = FxHashSet::default();
 
         while eat(SymbolicBDDToken::Let, tokens) {
             if let Some(SymbolicBDDToken::Ident(_)) = tokens.peek() {
@@ -868,6 +973,12 @@ impl SymbolicBDD {
                 }
             } else {
                 let name = Self::parse_reference_name(tokens)?;
+                if !defined.insert(name.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} is defined twice"),
+                    ));
+                }
                 expect(SymbolicBDDToken::Assign, tokens)?;
                 definitions.push((name, Self::parse_sub_formula(tokens)?));
             }
@@ -1168,6 +1279,11 @@ impl SymbolicBDD {
 
     fn parse_countable(tokens: &mut TokenReader) -> io::Result<usize> {
         match tokens.next() {
+            // counts are compared as i64, also after adding one
+            Some(SymbolicBDDToken::Countable(n)) if *n >= i64::MAX as usize => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the number {n} is too large"),
+            )),
             Some(SymbolicBDDToken::Countable(n)) => Ok(*n),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1367,14 +1483,7 @@ impl SymbolicBDD {
     fn parse_negation(tokens: &mut TokenReader) -> io::Result<Self> {
         expect(SymbolicBDDToken::Not, tokens)?;
 
-        let sf = Self::parse_simple_sub_formula(tokens);
-
-        if let Ok(sf_ok) = sf {
-            Ok(Self::Not(Box::new(sf_ok)))
-        } else {
-            // failover if the next part is not a simple formula
-            Ok(Self::Not(Box::new(Self::parse_sub_formula(tokens)?)))
-        }
+        Ok(Self::Not(Box::new(Self::parse_simple_sub_formula(tokens)?)))
     }
 
     fn parse_parentized_formula(tokens: &mut TokenReader) -> io::Result<Self> {
@@ -1417,10 +1526,14 @@ impl SymbolicBDD {
         }
 
         contents.read_to_string(&mut src)?;
+        // the input may be NUL-terminated
+        let src = src.trim_end_matches('\0');
 
-        for c in TOKENIZER.captures_iter(src.as_str()) {
-            let capture = c.get(0).expect("tokenizer capture has a full match");
-            advance_source_location(&src[source_cursor..capture.start()], &mut line, &mut column);
+        for c in TOKENIZER.captures_iter(src) {
+            let capture = c.get_match();
+            let skipped = &src[source_cursor..capture.start()];
+            check_skipped(skipped, line, column)?;
+            advance_source_location(skipped, &mut line, &mut column);
             let token_position = SourcePosition { line, column };
 
             if let Some(symbol) = c.name("symbol") {
@@ -1442,7 +1555,27 @@ impl SymbolicBDD {
                     ")" => result.push(SymbolicBDDToken::CloseParen),
                     "[" => result.push(SymbolicBDDToken::OpenSquare),
                     "]" => result.push(SymbolicBDDToken::CloseSquare),
-                    ":=" => result.push(SymbolicBDDToken::Assign),
+                    ":=" => {
+                        // earlier uses of the name were read as a variable
+                        if let [
+                            tokens @ ..,
+                            SymbolicBDDToken::Let,
+                            SymbolicBDDToken::Reference(name),
+                        ] = result.as_slice()
+                            && variable_indexes.contains_key(name)
+                            && tokens.iter().any(
+                                |t| matches!(t, SymbolicBDDToken::Ident(v) if v.name.as_ref() == name),
+                            )
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "{name} is used before its definition at line {line}, column {column}"
+                                ),
+                            ));
+                        }
+                        result.push(SymbolicBDDToken::Assign);
+                    }
                     ":" | "," => {
                         // `let a, b: A;` declares `a` and `b`, so `a` is not the name of a definition
                         if let [.., SymbolicBDDToken::Let, SymbolicBDDToken::Reference(name)] =
@@ -1545,6 +1678,8 @@ impl SymbolicBDD {
             source_cursor = capture.end();
         }
 
+        check_skipped(&src[source_cursor..], line, column)?;
+
         // force-insert EOF if not exists
         if result.last() != Some(&SymbolicBDDToken::Eof) {
             result.push(SymbolicBDDToken::Eof);
@@ -1593,6 +1728,18 @@ const fn binary_operator(token: &SymbolicBDDToken) -> Option<(BinaryOperator, u8
         SymbolicBDDToken::Eq => Some((BinaryOperator::Equals, 6, false)),
         _ => None,
     }
+}
+
+// only whitespace may be skipped between tokens
+fn check_skipped(skipped: &str, mut line: usize, mut column: usize) -> io::Result<()> {
+    let Some((i, c)) = skipped.char_indices().find(|(_, c)| !c.is_whitespace()) else {
+        return Ok(());
+    };
+    advance_source_location(&skipped[..i], &mut line, &mut column);
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unexpected character {c:?} at line {line}, column {column}"),
+    ))
 }
 
 fn expect(token: SymbolicBDDToken, tokens: &mut TokenReader) -> io::Result<()> {

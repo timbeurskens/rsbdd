@@ -1,0 +1,9 @@
+---
+source: tests/cli.rs
+expression: "run(&[\"--prove\", \"-e\", \"(forall x # x | p(x)) => p(A)\"])"
+---
+$ rsbdd --prove -e (forall x # x | p(x)) => p(A)
+status: 1
+--- stdout
+--- stderr
+Error: x is used both as a term and as a boolean variable

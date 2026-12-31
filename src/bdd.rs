@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use itertools::Itertools;
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::store::{FALSE, RawNode, Store, TRUE};
 use crate::{BDDSymbol, NamedSymbol, TruthTableEntry};
@@ -17,6 +17,7 @@ macro_rules! bdd {
             let input = stringify!($($expr)+);
             let mut input_reader = std::io::BufReader::new(input.as_bytes());
             let parsed_formula = rsbdd::parser::ParsedFormula::new(&mut input_reader, None)?;
+            parsed_formula.check_references()?;
 
             Ok(parsed_formula.eval())
         })()
@@ -84,16 +85,23 @@ impl<S: BDDSymbol> BDD<S> {
         self.id == FALSE
     }
 
+    /// All distinct nodes of this BDD
     pub fn node_list(&self) -> Vec<Self> {
-        match self.node() {
-            Node::Choice(l, _, r) => l
-                .node_list()
-                .into_iter()
-                .chain([self.clone()])
-                .chain(r.node_list())
-                .collect(),
-            Node::True | Node::False => vec![self.clone()],
+        fn visit<S: BDDSymbol>(b: BDD<S>, seen: &mut FxHashSet<u32>, out: &mut Vec<BDD<S>>) {
+            if !seen.insert(b.id) {
+                return;
+            }
+            if let Node::Choice(l, _, r) = b.node() {
+                visit(l, seen, out);
+                out.push(b);
+                visit(r, seen, out);
+            } else {
+                out.push(b);
+            }
         }
+        let mut nodes = Vec::new();
+        visit(self.clone(), &mut FxHashSet::default(), &mut nodes);
+        nodes
     }
 
     /// A hash identifying this node within its environment.
@@ -193,6 +201,8 @@ enum Op {
     And,
     Or,
     Not,
+    Xor,
+    Iff,
 }
 
 /// The environment owning all nodes of a set of [`BDD`]s.
@@ -371,16 +381,13 @@ impl<S: BDDSymbol> BDDEnv<S> {
     /// eq computes a iff b
     pub fn eq(&self, a: BDD<S>, b: BDD<S>) -> BDD<S> {
         let (a, b) = (self.id(&a), self.id(&b));
-        self.wrap(self.and_id(self.implies_id(a, b), self.implies_id(b, a)))
+        self.wrap(self.iff_id(a, b))
     }
 
     /// exclusive disjunction
     pub fn xor(&self, a: BDD<S>, b: BDD<S>) -> BDD<S> {
         let (a, b) = (self.id(&a), self.id(&b));
-        self.wrap(self.or_id(
-            self.and_id(self.not_id(a), b),
-            self.and_id(a, self.not_id(b)),
-        ))
+        self.wrap(self.xor_id(a, b))
     }
 
     /// joint denial (nor)
@@ -419,6 +426,24 @@ impl<S: BDDSymbol> BDDEnv<S> {
         }
     }
 
+    fn xor_id(&self, a: u32, b: u32) -> u32 {
+        match (a, b) {
+            _ if a == b => FALSE,
+            (FALSE, x) | (x, FALSE) => x,
+            (TRUE, x) | (x, TRUE) => self.not_id(x),
+            _ => self.apply(Op::Xor, a.min(b), a.max(b)),
+        }
+    }
+
+    fn iff_id(&self, a: u32, b: u32) -> u32 {
+        match (a, b) {
+            _ if a == b => TRUE,
+            (TRUE, x) | (x, TRUE) => x,
+            (FALSE, x) | (x, FALSE) => self.not_id(x),
+            _ => self.apply(Op::Iff, a.min(b), a.max(b)),
+        }
+    }
+
     fn not_id(&self, a: u32) -> u32 {
         match a {
             FALSE => TRUE,
@@ -447,6 +472,8 @@ impl<S: BDDSymbol> BDDEnv<S> {
             };
             let binop = |x, y| match op {
                 Op::And => self.and_id(x, y),
+                Op::Xor => self.xor_id(x, y),
+                Op::Iff => self.iff_id(x, y),
                 _ => self.or_id(x, y),
             };
             let hi = binop(ah, bh);
@@ -661,25 +688,33 @@ impl<S: BDDSymbol> BDDEnv<S> {
     pub fn retain_choice_bottom_up(&self, src: BDD<S>, filter: TruthTableEntry) -> BDD<S> {
         match filter {
             TruthTableEntry::Any => src,
-            _ => self.wrap(self.retain_choice_id(self.id(&src), filter)),
+            _ => self.wrap(self.retain_choice_id(self.id(&src), filter, &mut FxHashMap::default())),
         }
     }
 
-    fn retain_choice_id(&self, src: u32, filter: TruthTableEntry) -> u32 {
+    fn retain_choice_id(
+        &self,
+        src: u32,
+        filter: TruthTableEntry,
+        memo: &mut FxHashMap<u32, u32>,
+    ) -> u32 {
         if src <= TRUE {
             return src;
         }
+        if let Some(&result) = memo.get(&src) {
+            return result;
+        }
 
         let n = self.node(src);
-        let true_subtree = self.retain_choice_id(n.hi, filter);
-        let false_subtree = self.retain_choice_id(n.lo, filter);
+        let true_subtree = self.retain_choice_id(n.hi, filter, memo);
+        let false_subtree = self.retain_choice_id(n.lo, filter, memo);
         let keep = if filter.is_true() {
             true_subtree != FALSE
         } else {
             false_subtree == TRUE || true_subtree > TRUE
         };
 
-        if keep {
+        let result = if keep {
             self.mk(n.var, true_subtree, false_subtree)
         } else {
             eprintln!(
@@ -691,6 +726,8 @@ impl<S: BDDSymbol> BDDEnv<S> {
             } else {
                 true_subtree
             }
-        }
+        };
+        memo.insert(src, result);
+        result
     }
 }

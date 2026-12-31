@@ -33,7 +33,7 @@ Filtering:
   -c, --retain-choices <true|false|any>  Only retain choice variables when filtering [default: Any]
 
 Benchmarking:
-  -b, --benchmark <N>  Repeat the solving process n times for more accurate performance reports
+  -b, --benchmark <N>  Solve the formula n times, each time from scratch, and report the runtime
   -g, --plot           Use GNUPlot to plot the runtime distribution
 
 Solver:
@@ -55,6 +55,9 @@ Examples:
   rsbdd examples/fol/dreadbury.txt --prove
 
 ```
+
+To compare the performance of two versions of the solver, run `cargo bench` in both. It parses and solves a fixed set of
+problems and reports the median runtimes and the number of nodes created. `cargo bench -- sudoku parity` runs a selection.
 
 ## maxclique2rsbdd
 
@@ -123,7 +126,7 @@ Converts a sudoku puzzle into an rsbdd formula
 Usage: sudoku2rsbdd [OPTIONS] [INPUT] [OUTPUT]
 
 Arguments:
-  [INPUT]   The input sudoku file
+  [INPUT]   The input sudoku file, any character other than 1-9 is a blank cell
   [OUTPUT]  The output rsbdd file
 
 Options:

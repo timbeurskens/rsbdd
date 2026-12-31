@@ -84,6 +84,20 @@ fn test_parse_errors() {
         "[a] = ",
         "exists # a",
         "if a then b",
+        "~a",
+        "a & @ b",
+        "a & \"unterminated",
+        "-(a b c",
+        "-[a, b] c d",
+        "a & {undefined}",
+        "let f := {undefined}; a & f",
+        "[a] <= 18446744073709551615",
+        "[a] > 9223372036854775807",
+        "let f := a; let g := f; let f := b; g",
+        "let g := f; let f := a; g",
+        "forall x # (x | p(x))",
+        "sum x # q(x) -> x; q(A)",
+        "let d := x; forall x # d | p(x)",
     ]));
 }
 
@@ -115,10 +129,39 @@ fn test_formula_edge_cases() {
         "mu X # X | a",
         "mu X # X",
         "nu X # X",
-        "{undefined}",
         "\"only a comment\" a",
         "a and b or not c",
     ]));
+}
+
+/// A variable name can be bound as a term and as a boolean by different quantifiers
+#[test]
+fn test_shadowed_variables() {
+    insta::assert_snapshot!(run_formulas(&[
+        "forall x # (x | exists x # p(x))",
+        "forall x # (p(x) | exists x # x & a)",
+    ]));
+}
+
+#[test]
+fn test_prove_mixed_variable() {
+    insta::assert_snapshot!(run(&["--prove", "-e", "(forall x # x | p(x)) => p(A)"]));
+}
+
+#[test]
+fn test_ordering_with_unused_variables() {
+    let ordering = "tests/data/ordering/unused_variables.txt";
+
+    insta::assert_snapshot!(
+        ["a | (b & -b)", "a & -b"]
+            .map(|f| run(&["-t", "-f", "true", "-o", ordering, "-e", f]))
+            .join("\n")
+    );
+}
+
+#[test]
+fn test_benchmark_requires_a_run() {
+    insta::assert_snapshot!(run(&["-b", "0", "-e", "true"]));
 }
 
 #[test]

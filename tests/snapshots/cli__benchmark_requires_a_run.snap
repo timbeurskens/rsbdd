@@ -1,0 +1,11 @@
+---
+source: tests/cli.rs
+expression: "run(&[\"-b\", \"0\", \"-e\", \"true\"])"
+---
+$ rsbdd -b 0 -e true
+status: 2
+--- stdout
+--- stderr
+error: invalid value '0' for '--benchmark <N>': number would be zero for non-zero type
+
+For more information, try '--help'.
