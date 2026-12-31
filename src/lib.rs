@@ -11,6 +11,7 @@ pub mod parser_io;
 pub mod plot;
 pub mod prover;
 pub mod rewriter;
+pub mod set;
 
 mod store;
 
