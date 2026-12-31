@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{CommandFactory, Parser, ValueHint};
-use itertools::Itertools;
 
 use rsbdd::BDDSymbol;
 use rsbdd::NamedSymbol;
@@ -143,8 +142,8 @@ struct Args {
     prove: bool,
 
     #[clap(long, requires = "prove", help_heading = "Solver")]
-    /// With --prove, print a witness of every atom quantifier that is existential in a proven goal: the atoms that are
-    /// true in a choice that satisfies an `exists`, or falsifies a `forall` under a negation.
+    /// With --prove, print a witness of the outermost existential quantifiers of a proven goal: the values of the
+    /// variables of `exists x`, or the atoms that are true in a satisfying choice of an atom quantifier.
     witness: bool,
 
     #[clap(
@@ -269,8 +268,7 @@ fn run() -> anyhow::Result<ExitCode> {
             Prover::prove_within(&parsed, args.witness, args.timeout.map(Duration::from_secs))?;
         let (mut lines, message, status) = match outcome {
             Outcome::Proven(mut lines, witnesses) => {
-                let witnesses = witnesses.iter().map(|w| w.iter().join(", "));
-                lines.extend(witnesses.map(|w| format!("witness: {w}")));
+                lines.extend(witnesses.iter().map(|w| format!("witness: {w}")));
                 (lines, "theorem", 10)
             }
             Outcome::Disproven(model) => {

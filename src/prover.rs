@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,7 +14,7 @@ use crate::bdd::{BDD, Node};
 use crate::model::{Model, find_model, is_expired};
 use crate::parser::{BinaryOperator, DomainConstant, ParsedFormula, QuantifierType, SymbolicBDD};
 use crate::rewriter::{
-    Rewriter, Rule, Substitution, complete, invalid, join, lpo, match_pattern, normalize,
+    Rewriter, Rule, Substitution, complete, contains, invalid, join, lpo, match_pattern, normalize,
     occurs_as_term, positions, rank, replace, resolve, size, split_rules, subst, term, unify,
 };
 use crate::stack::with_deep_stack;
@@ -22,19 +23,49 @@ use crate::types::{erasable, erase, typing_axioms};
 const PROVER_STEPS: usize = 100000;
 /// The steps to find a contradiction between the rules alone, after a proof that also uses the goal
 const RULE_STEPS: usize = 200;
+/// The total steps to prove the goal again without each of the values of its witnesses
+const WITNESS_STEPS: usize = 2000;
+/// The values are not reduced if there are fewer steps than this for each of them
+const MIN_WITNESS_STEPS: usize = 100;
 const DISTRIBUTION_LIMIT: usize = 4;
 /// The origin of the clauses of the negated goal
 const GOAL: &str = "negated goal";
 
 /// The result of a proof attempt
 pub enum Outcome {
-    /// The formula is valid, with the derivation of the empty clause and the witnesses of the existential atom
-    /// quantifiers of the goal: the atoms that are true in a satisfying choice
-    Proven(Vec<String>, Vec<Vec<DomainConstant>>),
+    /// The formula is valid, with the derivation of the empty clause and the witnesses of the existential quantifiers of
+    /// the goal
+    Proven(Vec<String>, Vec<Witness>),
     /// The formula is not valid: the clauses are saturated without the empty clause, or have a finite countermodel
     Disproven(Option<Model>),
     /// No proof was found within the step, time or memory limit
     Unknown,
+}
+
+/// A witness of an existential quantifier of a proven goal
+pub enum Witness {
+    /// The atoms that are true in a satisfying choice of an atom quantifier
+    Atoms(Vec<DomainConstant>),
+    /// The alternative values of the variables of `exists xs # f`: the goal also holds if the quantifier is replaced by
+    /// the disjunction of `f` for these values. The constant `_` stands for any value.
+    Values(Vec<NamedSymbol>, Vec<Vec<DomainConstant>>),
+}
+
+impl fmt::Display for Witness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Atoms(atoms) => write!(f, "{}", atoms.iter().join(", ")),
+            Self::Values(vars, alternatives) => {
+                let mut alternatives = alternatives.iter().map(|values| {
+                    vars.iter()
+                        .zip(values)
+                        .map(|(x, value)| format!("{x} = {value}"))
+                        .join(", ")
+                });
+                write!(f, "{}", alternatives.join(" or "))
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -44,11 +75,18 @@ pub(crate) struct Literal {
     pub(crate) r: DomainConstant,
 }
 
+/// The values of the variables of a block of existential quantifiers of the goal, for its index in [`Prover::blocks`]
+type Instance = (usize, Vec<DomainConstant>);
+
+#[derive(Clone)]
 pub(crate) struct Clause {
     pub(crate) literals: Vec<Literal>,
     pub(crate) vars: Vec<NamedSymbol>,
     origin: &'static str,
     parents: Vec<usize>,
+    // the instances of the existential quantifiers of the goal that the clause was derived from, if witnesses are
+    // requested
+    instances: Vec<Instance>,
 }
 
 #[derive(Clone, Default)]
@@ -56,6 +94,8 @@ struct Scope {
     terms: Substitution,
     universals: Vec<DomainConstant>,
     booleans: FxHashMap<NamedSymbol, bool>,
+    // the block of existential quantifiers of the goal that the formula is directly in
+    block: Option<usize>,
 }
 
 /// A first-order theorem prover by superposition (Bachmair & Ganzinger, 1994) with a given-clause loop.
@@ -84,16 +124,20 @@ pub struct Prover {
     definitions: Vec<Vec<Literal>>,
     rewriter: Rewriter,
     finite: ParsedFormula,
-    // whether atom quantifiers record witnesses: only while the goal is input, and only if they are requested
+    // whether quantifiers record witnesses: only while the goal is input, and only if they are requested
     witnessing: bool,
-    witnesses: Vec<Vec<DomainConstant>>,
+    witnesses: Vec<Witness>,
+    // the variables of the outermost existential quantifiers of the goal, each with its variable in the clauses
+    blocks: Vec<Vec<(NamedSymbol, NamedSymbol)>>,
+    // the instances of the last empty clause
+    used: Vec<Instance>,
     // the estimated number of bytes used by the clauses, and its limit
     memory: usize,
     deadline: Option<Instant>,
 }
 
 impl Prover {
-    /// Prove a formula, with the witnesses of the atom quantifiers that are existential in the goal if `witnesses` is set
+    /// Prove a formula, with the witnesses of the quantifiers that are existential in the goal if `witnesses` is set
     pub fn prove(parsed: &ParsedFormula, witnesses: bool) -> io::Result<Outcome> {
         Self::prove_within(parsed, witnesses, None)
     }
@@ -136,6 +180,8 @@ impl Prover {
             finite: parsed.clone(),
             witnessing: false,
             witnesses: Vec::new(),
+            blocks: Vec::new(),
+            used: Vec::new(),
             memory: 0,
             deadline,
         };
@@ -212,9 +258,15 @@ impl Prover {
         prover.precedence = ranks;
 
         let input = prover.clauses.len();
+        let clauses = if prover.blocks.is_empty() {
+            Vec::new()
+        } else {
+            prover.clauses.clone()
+        };
         prover.deadline = after(time_limit.map(|limit| limit / 2));
         let outcome = prover.saturate(PROVER_STEPS)?;
         if let Outcome::Proven(proof, _) = outcome {
+            let instances = std::mem::take(&mut prover.used);
             // everything follows from contradictory rules, also if this proof happens to use the goal
             if !no_rules {
                 prover.clauses.truncate(input);
@@ -223,6 +275,8 @@ impl Prover {
                 prover.deadline = deadline;
                 prover.saturate(RULE_STEPS)?;
             }
+            prover.deadline = deadline;
+            prover.values(&clauses, instances);
             return Ok(Outcome::Proven(proof, prover.witnesses));
         }
         // the derived clauses may use all memory of the limit
@@ -381,7 +435,8 @@ impl Prover {
     ) -> io::Result<()> {
         let nnf = self.nnf(formula, positive, &Scope::default())?;
         for literals in nnf.into_iter().chain(std::mem::take(&mut self.definitions)) {
-            self.add(literals, origin, vec![]);
+            let instances = self.quantified(&literals);
+            self.add(literals, origin, vec![], instances);
         }
         Ok(())
     }
@@ -450,13 +505,19 @@ impl Prover {
                 vars,
                 body,
             ) => {
+                let mut scope = scope.clone();
                 let Some((v, rest)) = vars.split_first() else {
-                    return self.nnf(body, positive, scope);
+                    // the block goes on in `exists x # exists y # ..`
+                    if !matches!(body.as_ref(), SymbolicBDD::Quantifier(inner, ..) if inner == q) {
+                        scope.block = None;
+                    }
+                    return self.nnf(body, positive, &scope);
                 };
                 let rest = SymbolicBDD::Quantifier(*q, rest.to_vec(), body.clone());
                 let universal = (*q == QuantifierType::Forall) == positive;
-                let mut scope = scope.clone();
                 if !occurs_as_term(body, v) {
+                    // both values of a boolean variable are clauses, so the values of the other variables may differ
+                    scope.block = None;
                     scope.booleans.insert(v.clone(), true);
                     let a = self.nnf(&rest, positive, &scope)?;
                     scope.booleans.insert(v.clone(), false);
@@ -468,6 +529,19 @@ impl Prover {
                 } else {
                     format!("sk{}", self.fresh + 1)
                 });
+                // a `forall` that is universal in the clauses, such as a fact `(forall x # ..) => ..`, asks for no value
+                if self.witnessing
+                    && *q == QuantifierType::Exists
+                    && universal
+                    && scope.universals.is_empty()
+                    && scope.booleans.is_empty()
+                {
+                    scope.block = Some(self.blocks.len());
+                    self.blocks.push(Vec::new());
+                }
+                if let Some(block) = scope.block {
+                    self.blocks[block].push((v.clone(), symbol.clone()));
+                }
                 let value = if universal {
                     self.variables.insert(symbol.clone());
                     DomainConstant::Terminal(symbol)
@@ -587,7 +661,145 @@ impl Prover {
                 hi
             };
         }
-        self.witnesses.push(atoms);
+        self.witnesses.push(Witness::Atoms(atoms));
+    }
+
+    /// The blocks of existential quantifiers whose variables occur in the literals of a clause of the goal
+    fn quantified(&self, literals: &[Literal]) -> Vec<Instance> {
+        let occurs = |x| {
+            literals
+                .iter()
+                .any(|l| contains(&l.l, x) || contains(&l.r, x))
+        };
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, vars)| vars.iter().any(|(_, x)| occurs(x)))
+            .map(|(block, vars)| {
+                let values = vars
+                    .iter()
+                    .map(|(_, x)| DomainConstant::Terminal(x.clone()));
+                (block, values.collect())
+            })
+            .collect()
+    }
+
+    /// Record the values of the existential quantifiers of the goal as witnesses, from the instances used by the proof
+    /// and the clauses of the axioms and the negated goal. The proof may have used more instances than it needs, so
+    /// every instance without which the goal is easily proven again is left out.
+    fn values(&mut self, clauses: &[Clause], instances: Vec<Instance>) {
+        let mut instances = self.unify_instances(instances);
+        // the variables that are left have any value
+        let any = self.symbol("any".to_string());
+        let mut any_value = Substitution::default();
+        for x in self.variables_of(&instances) {
+            any_value.insert(x, DomainConstant::Terminal(any.clone()));
+        }
+        instances = map_instances(&instances, |t| subst(t, &any_value));
+
+        // the largest values first
+        let weight = |(_, values): &Instance| Reverse(values.iter().map(size).sum::<usize>());
+        let steps = WITNESS_STEPS / instances.len().max(1);
+        for instance in instances.iter().cloned().sorted_by_key(weight) {
+            if instances.len() > 1 && steps >= MIN_WITNESS_STEPS {
+                let mut others = instances.clone();
+                others.retain(|other| *other != instance);
+                if self.suffices(clauses, &others, steps) {
+                    instances = others;
+                }
+            }
+        }
+
+        let wildcard = NamedSymbol {
+            name: Rc::new("_".to_string()),
+            id: any.id,
+        };
+        let wildcard = Substitution::from_iter([(any, DomainConstant::Terminal(wildcard))]);
+        let instances = map_instances(&instances, |t| subst(t, &wildcard));
+        for (block, vars) in self.blocks.iter().enumerate() {
+            let alternatives: Vec<_> = instances
+                .iter()
+                .filter(|(b, _)| *b == block)
+                .map(|(_, values)| values.clone())
+                .collect();
+            if !alternatives.is_empty() {
+                let vars = vars.iter().map(|(v, _)| v.clone()).collect();
+                self.witnesses.push(Witness::Values(vars, alternatives));
+            }
+        }
+    }
+
+    /// Unify the instances of the same block: a proof may use `x = A` and `y = B` in different clauses
+    fn unify_instances(&self, mut instances: Vec<Instance>) -> Vec<Instance> {
+        let vars = self.variables_of(&instances);
+        let unifier = |(a, xs): &Instance, (b, ys): &Instance| {
+            let mut sigma = Substitution::default();
+            (a == b
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| unify(x, y, &vars, &mut sigma)))
+            .then_some(sigma)
+        };
+        while let Some(sigma) = instances
+            .iter()
+            .array_combinations()
+            .find_map(|[a, b]| unifier(a, b))
+        {
+            // this makes at least two instances equal
+            instances = map_instances(&instances, |t| resolve(t, &sigma));
+        }
+        instances
+    }
+
+    /// The variables in the values of instances
+    fn variables_of(&self, instances: &[Instance]) -> Vec<NamedSymbol> {
+        let mut subterms = Vec::new();
+        for t in instances.iter().flat_map(|(_, values)| values) {
+            positions(t, &mut vec![], &mut subterms);
+        }
+        subterms
+            .into_iter()
+            .filter_map(|(_, t)| match t {
+                DomainConstant::Terminal(v) if self.variables.contains(v) => Some(v.clone()),
+                _ => None,
+            })
+            .unique()
+            .collect()
+    }
+
+    /// Whether the clauses are refuted within a number of steps, with only these instances of the existential
+    /// quantifiers of the goal
+    fn suffices(&mut self, clauses: &[Clause], instances: &[Instance], steps: usize) -> bool {
+        self.clauses.clear();
+        self.memory = 0;
+        for clause in clauses {
+            let choices = clause.instances.iter().map(|(block, vars)| {
+                instances
+                    .iter()
+                    .filter(move |(b, _)| b == block)
+                    .map(move |(_, values)| (vars, values))
+            });
+            // the product of no blocks is a single empty choice: the clause itself
+            for choice in choices.multi_cartesian_product() {
+                let theta: Substitution = choice
+                    .into_iter()
+                    .flat_map(|(vars, values)| vars.iter().zip(values))
+                    .map(|(x, value)| (functor(x).0, value.clone()))
+                    .collect();
+                let literals = clause
+                    .literals
+                    .iter()
+                    .map(|l| Literal {
+                        positive: l.positive,
+                        l: subst(&l.l, &theta),
+                        r: subst(&l.r, &theta),
+                    })
+                    .collect();
+                self.add(literals, clause.origin, vec![], vec![]);
+            }
+        }
+        matches!(self.saturate(steps), Ok(Outcome::Proven(..)))
     }
 
     /// The atom naming a BDD node, adding its definition
@@ -710,7 +922,13 @@ impl Prover {
     }
 
     /// Add a clause with fresh variables, returning its index
-    fn add(&mut self, literals: Vec<Literal>, origin: &'static str, parents: Vec<usize>) -> usize {
+    fn add(
+        &mut self,
+        literals: Vec<Literal>,
+        origin: &'static str,
+        parents: Vec<usize>,
+        instances: Vec<Instance>,
+    ) -> usize {
         let mut theta = Substitution::default();
         let mut vars = Vec::new();
         let mut subterms = Vec::new();
@@ -738,11 +956,18 @@ impl Prover {
                 r: subst(&l.r, &theta),
             })
             .collect();
+        let instances = map_instances(&instances, |t| subst(t, &theta));
+        self.memory += instances
+            .iter()
+            .flat_map(|(_, values)| values)
+            .map(|t| size(t) * size_of::<DomainConstant>())
+            .sum::<usize>();
         self.clauses.push(Clause {
             literals,
             vars,
             origin,
             parents,
+            instances,
         });
         let c = self.clauses.len() - 1;
         self.memory += size_of::<Clause>()
@@ -752,13 +977,14 @@ impl Prover {
     }
 
     /// The outcome for the empty clause `c`. The rules are contradictory if it does not depend on the goal.
-    fn proven(&self, c: usize) -> io::Result<Outcome> {
+    fn proven(&mut self, c: usize) -> io::Result<Outcome> {
         let derivation = self.derivation(c);
         if derivation.iter().all(|&c| self.clauses[c].origin != GOAL) {
             return Err(invalid(
                 "the rewrite rules contradict each other, so every formula would be a theorem",
             ));
         }
+        self.used.clone_from(&self.clauses[c].instances);
         Ok(Outcome::Proven(self.proof(derivation), Vec::new()))
     }
 
@@ -846,7 +1072,8 @@ impl Prover {
         let literals = self.clauses[c].literals.clone();
         let origin = self.clauses[c].origin;
         let parents = self.clauses[c].parents.clone();
-        self.add(literals, origin, parents)
+        let instances = self.clauses[c].instances.clone();
+        self.add(literals, origin, parents, instances)
     }
 
     /// Simplify a clause by demodulation, removing `s != s` and duplicate literals, and delete it if it is a tautology
@@ -859,11 +1086,12 @@ impl Prover {
     ) -> Option<usize> {
         let mut literals: Vec<Literal> = Vec::new();
         let mut used = Vec::new();
+        let mut instances = self.clauses[c].instances.clone();
         let mut changed = false;
         for literal in &self.clauses[c].literals {
             let atom = self.is_atom(literal);
-            let l = self.demodulate(&literal.l, atom, demodulators, &mut used);
-            let r = self.demodulate(&literal.r, false, demodulators, &mut used);
+            let l = self.demodulate(&literal.l, atom, demodulators, &mut used, &mut instances);
+            let r = self.demodulate(&literal.r, false, demodulators, &mut used, &mut instances);
             changed |= l != literal.l || r != literal.r;
             let simplified = Literal {
                 positive: literal.positive,
@@ -893,7 +1121,12 @@ impl Prover {
             literals.push(simplified);
         }
         let c = if changed {
-            self.add(literals, "simplification", [vec![c], used].concat())
+            self.add(
+                literals,
+                "simplification",
+                [vec![c], used].concat(),
+                instances,
+            )
         } else {
             c
         };
@@ -901,13 +1134,14 @@ impl Prover {
     }
 
     /// Rewrite a term, or the atom of a predicate, to normal form with the demodulators, collecting the clauses of the
-    /// demodulators that were used. A demodulator `p(..) -> true` only rewrites an atom.
+    /// demodulators that were used and their instances of the goal. A demodulator `p(..) -> true` only rewrites an atom.
     fn demodulate(
         &self,
         t: &DomainConstant,
         atom: bool,
         demodulators: &[(Rule, usize)],
         used: &mut Vec<usize>,
+        instances: &mut Vec<Instance>,
     ) -> DomainConstant {
         let mut t = t.clone();
         'rewrite: loop {
@@ -926,6 +1160,14 @@ impl Prover {
                     continue;
                 };
                 if s != t {
+                    let goal = &self.clauses[*clause].instances;
+                    if !goal.is_empty() {
+                        let mut matches = Vec::new();
+                        rewrite_steps(&t, rule, &mut matches);
+                        for sigma in matches {
+                            instances.extend(map_instances(goal, |t| subst(t, &sigma)));
+                        }
+                    }
                     t = s;
                     if !used.contains(clause) {
                         used.push(*clause);
@@ -1100,7 +1342,14 @@ impl Prover {
                                 l,
                                 r,
                             });
-                            conclusions.push((instantiate(&literals, &sigma), [from, into]));
+                            let instances = [from, into].map(|c| {
+                                map_instances(&self.clauses[c].instances, |t| resolve(t, &sigma))
+                            });
+                            conclusions.push((
+                                instantiate(&literals, &sigma),
+                                [from, into],
+                                instances.concat(),
+                            ));
                         }
                     }
                 }
@@ -1108,7 +1357,9 @@ impl Prover {
         }
         conclusions
             .into_iter()
-            .map(|(literals, parents)| self.add(literals, "superposition", parents.to_vec()))
+            .map(|(literals, parents, instances)| {
+                self.add(literals, "superposition", parents.to_vec(), instances)
+            })
             .collect()
     }
 
@@ -1125,6 +1376,8 @@ impl Prover {
                 .map(|(_, l)| l.clone())
                 .collect()
         };
+        let instances =
+            |sigma: &Substitution| map_instances(&clause.instances, |t| resolve(t, sigma));
         let mut conclusions = Vec::new();
         for (i, a) in clause.literals.iter().enumerate() {
             if !self.eligible(c, i) {
@@ -1132,7 +1385,11 @@ impl Prover {
             }
             let mut sigma = Substitution::default();
             if !a.positive && unify(&a.l, &a.r, vars, &mut sigma) {
-                conclusions.push((instantiate(&without(i), &sigma), "equality resolution"));
+                conclusions.push((
+                    instantiate(&without(i), &sigma),
+                    "equality resolution",
+                    instances(&sigma),
+                ));
             }
             if !a.positive {
                 continue;
@@ -1158,8 +1415,11 @@ impl Prover {
                                 l: t.clone(),
                                 r: t2.clone(),
                             });
-                            conclusions
-                                .push((instantiate(&literals, &sigma), "equality factoring"));
+                            conclusions.push((
+                                instantiate(&literals, &sigma),
+                                "equality factoring",
+                                instances(&sigma),
+                            ));
                         }
                     }
                 }
@@ -1167,7 +1427,7 @@ impl Prover {
         }
         conclusions
             .into_iter()
-            .map(|(literals, origin)| self.add(literals, origin, vec![c]))
+            .map(|(literals, origin, instances)| self.add(literals, origin, vec![c], instances))
             .collect()
     }
 
@@ -1277,6 +1537,44 @@ fn functor(t: &DomainConstant) -> (NamedSymbol, usize) {
         DomainConstant::Terminal(c) => (c.clone(), 0),
         DomainConstant::Application(f, args) => (f.clone(), args.len()),
     }
+}
+
+/// Apply a function to the values of instances, leaving out duplicates
+fn map_instances(
+    instances: &[Instance],
+    f: impl Fn(&DomainConstant) -> DomainConstant,
+) -> Vec<Instance> {
+    let mut mapped: Vec<Instance> = Vec::with_capacity(instances.len());
+    for (block, values) in instances {
+        let instance = (*block, values.iter().map(&f).collect());
+        if !mapped.contains(&instance) {
+            mapped.push(instance);
+        }
+    }
+    mapped
+}
+
+/// Rewrite a term to normal form with a rule as [normalize] does, collecting the match of every step
+fn rewrite_steps(
+    t: &DomainConstant,
+    rule: &Rule,
+    matches: &mut Vec<Substitution>,
+) -> DomainConstant {
+    let mut t = match t {
+        DomainConstant::Terminal(_) => t.clone(),
+        DomainConstant::Application(f, args) => {
+            let args = args.iter().map(|a| rewrite_steps(a, rule, matches));
+            DomainConstant::Application(f.clone(), args.collect())
+        }
+    };
+    let mut sigma = Substitution::default();
+    if match_pattern(&rule.lhs, &t, &rule.vars, &mut sigma)
+        && let Ok(rhs) = term(&rule.rhs, &sigma)
+    {
+        matches.push(sigma);
+        t = rewrite_steps(&rhs, rule, matches);
+    }
+    t
 }
 
 fn same_atom(a: &Literal, b: &Literal) -> bool {

@@ -41,8 +41,8 @@ Solver:
                             'unknown' if the clauses exceed the limit [default: 75% of available memory]
   -P, --prove               Prove the formula in first-order logic by superposition, with the rewrite rules as axioms, and print the
                             proof
-      --witness             With --prove, print a witness of every atom quantifier that is existential in a proven goal: the atoms
-                            that are true in a choice that satisfies an `exists`, or falsifies a `forall` under a negation
+      --witness             With --prove, print a witness of the outermost existential quantifiers of a proven goal: the values of
+                            the variables of `exists x`, or the atoms that are true in a satisfying choice of an atom quantifier
   -T, --timeout <SECONDS>   With --prove, answer 'unknown' if there is no proof or countermodel after about this many seconds
                             [default: no limit]
 

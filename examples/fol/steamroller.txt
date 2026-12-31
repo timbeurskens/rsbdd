@@ -18,11 +18,12 @@ From: Pelletier, Seventy-five problems for testing automatic theorem provers (19
 
 ---
 
-The facts imply the conclusion, but no animal is named: the prover has to find the eater (the wolf, eating the fox
-that eats grain, or the fox, eating the bird that eats grain) from the Skolem constants of the 'there are some' facts.
+The facts imply the conclusion, but no animal is named: the prover has to find the eater (the fox, eating the bird that
+eats grain) from the Skolem constants of the 'there are some' facts. With --witness, it prints them: x is the constant
+of the fox, and y is the constant of the bird.
 
 Run with:
-    rsbdd examples/fol/steamroller.txt --prove
+    rsbdd examples/fol/steamroller.txt --prove --witness
 "
 
 (
