@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::convert::Infallible;
 use std::fmt::{self, Debug};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -621,15 +622,23 @@ impl<S: BDDSymbol> BDDEnv<S> {
     where
         F: Fn(BDD<S>) -> BDD<S>,
     {
+        let Ok(result) = self.try_fp(a, |x| Ok::<_, Infallible>(t(x)));
+        result
+    }
+
+    /// Compute a fixed point as [`Self::fp`] does, with a transformer which may stop the iteration with an error.
+    pub fn try_fp<E, F>(&self, a: BDD<S>, t: F) -> Result<BDD<S>, E>
+    where
+        F: Fn(BDD<S>) -> Result<BDD<S>, E>,
+    {
         let mut s = a;
         loop {
-            let snew = t(s.clone());
+            let snew = t(s.clone())?;
             if snew == s {
-                break;
+                return Ok(s);
             }
             s = snew;
         }
-        s
     }
 
     pub fn model(&self, a: BDD<S>) -> BDD<S> {

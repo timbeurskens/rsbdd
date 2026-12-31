@@ -232,3 +232,28 @@ fn test_declarations() {
         "let a: type; let c, d: a; exists x: a # x = c",
     ]));
 }
+
+/// Options without an effect on a proof are rejected, and a time limit requires a proof
+#[test]
+fn test_ignored_options() {
+    for options in [
+        &["-t"][..],
+        &["-v"],
+        &["-m"],
+        &["-r"],
+        &["-g"],
+        &["-b", "2"],
+        &["-c", "true"],
+        &["-f", "true"],
+        &["-d", "-"],
+        &["-p", "-"],
+        &["-w", "-"],
+        &["-o", "ordering.txt"],
+    ] {
+        let output = run(&[&["--prove", "-e", "a"], options].concat());
+        assert!(output.contains("status: 2\n"), "{output}");
+        assert!(output.contains("cannot be used with"), "{output}");
+    }
+    let output = run(&["--timeout", "1", "-e", "a"]);
+    assert!(output.contains("status: 2\n"), "{output}");
+}

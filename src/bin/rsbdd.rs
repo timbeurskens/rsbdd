@@ -267,28 +267,20 @@ fn run() -> anyhow::Result<ExitCode> {
         parsed.check_references()?;
         let outcome =
             Prover::prove_within(&parsed, args.witness, args.timeout.map(Duration::from_secs))?;
-        let (message, status) = match &outcome {
-            Outcome::Proven(..) => ("theorem", 10),
-            Outcome::Disproven(_) => ("not a theorem", 20),
-            Outcome::Unknown => ("unknown", 30),
-        };
-        print_with(|w| {
-            match &outcome {
-                Outcome::Proven(proof, witnesses) => {
-                    for line in proof {
-                        writeln!(w, "{line}")?;
-                    }
-                    if args.witness {
-                        for witness in witnesses {
-                            writeln!(w, "witness: {}", witness.iter().join(", "))?;
-                        }
-                    }
-                }
-                Outcome::Disproven(Some(model)) => writeln!(w, "{model}")?,
-                Outcome::Disproven(None) | Outcome::Unknown => {}
+        let (mut lines, message, status) = match outcome {
+            Outcome::Proven(mut lines, witnesses) => {
+                let witnesses = witnesses.iter().map(|w| w.iter().join(", "));
+                lines.extend(witnesses.map(|w| format!("witness: {w}")));
+                (lines, "theorem", 10)
             }
-            writeln!(w, "{message}")
-        })?;
+            Outcome::Disproven(model) => {
+                let lines = model.iter().map(ToString::to_string).collect();
+                (lines, "not a theorem", 20)
+            }
+            Outcome::Unknown => (Vec::new(), "unknown", 30),
+        };
+        lines.push(message.to_string());
+        print_with(|w| lines.iter().try_for_each(|line| writeln!(w, "{line}")))?;
         return Ok(ExitCode::from(status));
     }
 

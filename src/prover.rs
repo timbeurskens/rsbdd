@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::NamedSymbol;
 use crate::bdd::{BDD, Node};
-use crate::model::{Model, find_model};
+use crate::model::{Model, find_model, is_expired};
 use crate::parser::{BinaryOperator, DomainConstant, ParsedFormula, QuantifierType, SymbolicBDD};
 use crate::rewriter::{
     Rewriter, Rule, Substitution, complete, invalid, join, lpo, match_pattern, normalize,
@@ -89,7 +89,6 @@ pub struct Prover {
     witnesses: Vec<Vec<DomainConstant>>,
     // the estimated number of bytes used by the clauses, and its limit
     memory: usize,
-    memory_limit: usize,
     deadline: Option<Instant>,
 }
 
@@ -138,7 +137,6 @@ impl Prover {
             witnessing: false,
             witnesses: Vec::new(),
             memory: 0,
-            memory_limit: parsed.env.memory_limit(),
             deadline,
         };
 
@@ -198,14 +196,10 @@ impl Prover {
             }
             goal
         };
-        let axioms = prover.clauses.len();
         prover.witnessing = witnesses;
         prover.input(&goal, false, GOAL)?;
         prover.witnessing = false;
-        let before = prover.clauses.len();
         prover.check_unique_names(names)?;
-        // the clauses of the rules, without the axioms that were removed
-        let axioms = axioms - (before - prover.clauses.len());
 
         let mut ranks = FxHashMap::default();
         rank(&prover.top, &[], &mut ranks);
@@ -223,14 +217,17 @@ impl Prover {
         if let Outcome::Proven(proof, _) = outcome {
             // everything follows from contradictory rules, also if this proof happens to use the goal
             if !no_rules {
-                prover.clauses.truncate(axioms);
+                prover.clauses.truncate(input);
+                prover.clauses.retain(|c| c.origin != GOAL);
                 prover.memory = 0;
                 prover.deadline = deadline;
                 prover.saturate(RULE_STEPS)?;
             }
             return Ok(Outcome::Proven(proof, prover.witnesses));
         }
-        Ok(find_model(&prover.clauses[..input], &prover.top, deadline)
+        // the derived clauses may use all memory of the limit
+        prover.clauses.truncate(input);
+        Ok(find_model(&prover.clauses, &prover.top, deadline)
             .map_or(outcome, |model| Outcome::Disproven(Some(model))))
     }
 
@@ -389,10 +386,6 @@ impl Prover {
         Ok(())
     }
 
-    fn is_expired(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
     /// The clauses of the negation normal form of a formula (or its negation), with Skolemized existentials
     fn nnf(
         &mut self,
@@ -401,7 +394,7 @@ impl Prover {
         scope: &Scope,
     ) -> io::Result<Vec<Vec<Literal>>> {
         use BinaryOperator::{And, Equals, Iff, Implies, ImpliesInv, Nand, Nor, Or, Xor};
-        if self.is_expired() {
+        if is_expired(self.deadline) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         let literal = |l: DomainConstant, r: DomainConstant| vec![vec![Literal { positive, l, r }]];
@@ -744,32 +737,29 @@ impl Prover {
                 l: subst(&l.l, &theta),
                 r: subst(&l.r, &theta),
             })
-            .collect::<Vec<_>>();
-        let symbols: usize = literals.iter().map(|l| size(&l.l) + size(&l.r)).sum();
-        self.memory += size_of::<Clause>()
-            + literals.len() * size_of::<Literal>()
-            + symbols * size_of::<DomainConstant>();
+            .collect();
         self.clauses.push(Clause {
             literals,
             vars,
             origin,
             parents,
         });
-        self.clauses.len() - 1
+        let c = self.clauses.len() - 1;
+        self.memory += size_of::<Clause>()
+            + self.clauses[c].literals.len() * size_of::<Literal>()
+            + self.weight(c) * size_of::<DomainConstant>();
+        c
     }
 
     /// The outcome for the empty clause `c`. The rules are contradictory if it does not depend on the goal.
     fn proven(&self, c: usize) -> io::Result<Outcome> {
-        if self
-            .derivation(c)
-            .iter()
-            .all(|&c| self.clauses[c].origin != GOAL)
-        {
+        let derivation = self.derivation(c);
+        if derivation.iter().all(|&c| self.clauses[c].origin != GOAL) {
             return Err(invalid(
                 "the rewrite rules contradict each other, so every formula would be a theorem",
             ));
         }
-        Ok(Outcome::Proven(self.proof(c), Vec::new()))
+        Ok(Outcome::Proven(self.proof(derivation), Vec::new()))
     }
 
     fn saturate(&mut self, steps: usize) -> io::Result<Outcome> {
@@ -780,7 +770,12 @@ impl Prover {
         let mut active: Vec<usize> = Vec::new();
         let mut demodulators: Vec<(Rule, usize)> = Vec::new();
 
+        let memory_limit = self.finite.env.memory_limit();
         for step in 0..steps {
+            // a step does not reach the check below if its clause is redundant
+            if is_expired(self.deadline) {
+                return Ok(Outcome::Unknown);
+            }
             for c in std::mem::take(&mut passive) {
                 by_weight.push(Reverse((self.weight(c), c)));
                 by_age.push(Reverse(c));
@@ -816,7 +811,7 @@ impl Prover {
 
             let copy = self.rename(given);
             for &other in &active {
-                if self.is_expired() || self.memory > self.memory_limit {
+                if is_expired(self.deadline) || self.memory > memory_limit {
                     return Ok(Outcome::Unknown);
                 }
                 let other = if other == given { copy } else { other };
@@ -1188,9 +1183,9 @@ impl Prover {
         used
     }
 
-    /// The derivation of a clause, one line per clause
-    fn proof(&self, c: usize) -> Vec<String> {
-        self.derivation(c)
+    /// A derivation, one line per clause
+    fn proof(&self, derivation: FxHashSet<usize>) -> Vec<String> {
+        derivation
             .into_iter()
             .sorted()
             .map(|c| {

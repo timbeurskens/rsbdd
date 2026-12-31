@@ -8,7 +8,7 @@ use crate::NamedSymbol;
 use crate::parser::{
     BinaryOperator, DomainConstant, ParsedFormula, QuantifierType, ReferenceContents, SymbolicBDD,
 };
-use crate::stack::MAX_DEPTH;
+use crate::stack::{MAX_DEPTH, too_deep};
 use crate::types::typing_rules;
 
 pub(crate) type Substitution = FxHashMap<NamedSymbol, DomainConstant>;
@@ -264,10 +264,10 @@ impl Rewriter {
         theta: &Substitution,
     ) -> io::Result<SymbolicBDD> {
         if self.depth == MAX_DEPTH {
-            return Err(self.last_applied.as_ref().map_or_else(
-                || invalid("the formula is nested too deeply"),
-                not_terminating,
-            ));
+            return Err(self
+                .last_applied
+                .as_ref()
+                .map_or_else(|| invalid(too_deep()), not_terminating));
         }
         self.depth += 1;
         let result = self.expand_formula(formula, theta);
@@ -453,6 +453,7 @@ impl Rewriter {
 
         let ground_size = size(&ground);
         self.expanding_size += ground_size;
+        let outer = self.last_applied.clone();
         if let DomainConstant::Application(name, _) = &ground {
             if ground_size > MAX_TERM_SIZE || self.expanding_size > MAX_NESTED_SIZE {
                 return Err(not_terminating(name));
@@ -472,6 +473,7 @@ impl Rewriter {
 
         self.expanding.remove(&ground);
         self.expanding_size -= ground_size;
+        self.last_applied = outer;
 
         let body = if bodies.is_empty() {
             SymbolicBDD::False
@@ -872,10 +874,6 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn not_a_term(f: &SymbolicBDD) -> io::Error {
-    invalid(format!("expected a term, found `{f}`"))
-}
-
 fn not_terminating(name: &NamedSymbol) -> io::Error {
     invalid(format!(
         "the rewrite rules for `{name}` do not seem to terminate"
@@ -894,7 +892,7 @@ pub(crate) fn term(operand: &SymbolicBDD, theta: &Substitution) -> io::Result<Do
     match operand {
         SymbolicBDD::Var(v) => Ok(subst(&DomainConstant::Terminal(v.clone()), theta)),
         SymbolicBDD::RuleApplication(t) => Ok(subst(t, theta)),
-        other => Err(not_a_term(other)),
+        other => Err(invalid(format!("expected a term, found `{other}`"))),
     }
 }
 
@@ -929,7 +927,7 @@ fn normalize_instance(
     work: &mut usize,
 ) -> io::Result<DomainConstant> {
     let instance = |t: &DomainConstant, theta: &Substitution, work: &mut usize| match t {
-        DomainConstant::Terminal(v) => Ok(theta.get(v).cloned().unwrap_or_else(|| t.clone())),
+        DomainConstant::Terminal(_) => Ok(subst(t, theta)),
         DomainConstant::Application(f, _) if depth > MAX_DEPTH => Err(not_terminating(f)),
         DomainConstant::Application(f, args) => {
             let args = args
@@ -948,25 +946,17 @@ fn normalize_instance(
         }) else {
             break;
         };
-        t = match &rule.rhs {
+        let SymbolicBDD::RuleApplication(rhs) = &rule.rhs else {
             // a variable of the rule is bound to a normal form
-            SymbolicBDD::Var(v) => {
-                return Ok(sigma
-                    .get(v)
-                    .cloned()
-                    .unwrap_or_else(|| DomainConstant::Terminal(v.clone())));
-            }
-            SymbolicBDD::RuleApplication(rhs) => {
-                let next = instance(rhs, &sigma, work)?;
-                let size = size(&next);
-                *work += size + STEP_WORK;
-                if size > MAX_TERM_SIZE || *work > MAX_WORK {
-                    return Err(not_terminating(f));
-                }
-                next
-            }
-            other => return Err(not_a_term(other)),
+            return term(&rule.rhs, &sigma);
         };
+        let next = instance(rhs, &sigma, work)?;
+        let size = size(&next);
+        *work += size + STEP_WORK;
+        if size > MAX_TERM_SIZE || *work > MAX_WORK {
+            return Err(not_terminating(f));
+        }
+        t = next;
     }
     Ok(t)
 }

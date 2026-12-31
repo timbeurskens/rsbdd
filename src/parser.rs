@@ -14,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::NamedSymbol;
 use crate::bdd::{BDD, BDDEnv};
 use crate::rewriter::{self, Rewriter, invalid};
-use crate::stack::{MAX_DEPTH, with_deep_stack};
+use crate::stack::{MAX_DEPTH, too_deep, with_deep_stack};
 
 lazy_static! {
     static ref TOKENIZER: Regex = Regex::new(r#"(?P<symbol>!|&|=>|->|-|<=>|<=|\||\^|#|\*|\+|>=|:=|:|=|>|<|\[|\]|,|;|\(|\))|(?P<countable>\d+)|\{(?P<reference>[\w']+)\}|(?P<identifier>[\w']+)|(?P<eof>$)|(?P<comment>"[^"]*")"#).expect("Error setting-up tokenizer regex");
@@ -398,10 +398,6 @@ impl Display for SourcePosition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "line {}, column {}", self.line, self.column)
     }
-}
-
-fn too_deep() -> String {
-    format!("the formula is nested too deeply (more than {MAX_DEPTH} levels)")
 }
 
 /// Operands of an associative operator nested to the left before they are grouped, see [`SymbolicBDD::combine`]
@@ -991,29 +987,24 @@ impl ParsedFormula {
         initial: bool,
         transformer: &SymbolicBDD,
     ) -> io::Result<BDD<NamedSymbol>> {
-        let mut current = self.env.mk_const(initial);
-        loop {
+        self.env.try_fp(self.env.mk_const(initial), |current| {
             let next = self.eval_recursive(
                 memo,
                 &self.replace_var(transformer, var, &SymbolicBDD::Subtree(current.clone())),
             )?;
-            if next == current {
-                return Ok(current);
-            }
-
             let (smaller, larger) = if initial {
                 (&next, &current)
             } else {
                 (&current, &next)
             };
-            if !self.env.implies(smaller.clone(), larger.clone()).is_true() {
+            if self.env.and(smaller.clone(), larger.clone()) != *smaller {
                 return Err(invalid(format!(
                     "the fixed point `{} {var}` may not exist, because its formula is not monotonic in `{var}`",
                     if initial { "gfp" } else { "lfp" }
                 )));
             }
-            current = next;
-        }
+            Ok(next)
+        })
     }
 
     pub fn usize2var(&self, usize: usize) -> &NamedSymbol {
@@ -1119,6 +1110,14 @@ impl SymbolicBDD {
         operands.into_iter().reduce(op)
     }
 
+    /// The application of an associative operator to a list of one or more operands
+    fn chain(op: BinaryOperator, operands: Vec<Self>) -> Self {
+        Self::combine(operands, |l, r| {
+            Self::BinaryOp(op, Box::new(l), Box::new(r))
+        })
+        .expect("an operator has operands")
+    }
+
     #[allow(clippy::type_complexity)]
     fn parse_formula(
         tokens: &mut TokenReader,
@@ -1171,10 +1170,7 @@ impl SymbolicBDD {
         {
             constraints.push(Self::parse_sub_formula(tokens)?);
         }
-        let result = Self::combine(constraints, |l, r| {
-            Self::BinaryOp(BinaryOperator::And, Box::new(l), Box::new(r))
-        })
-        .expect("a formula has at least one constraint");
+        let result = Self::chain(BinaryOperator::And, constraints);
 
         expect(SymbolicBDDToken::Eof, tokens)?;
 
@@ -1332,10 +1328,7 @@ impl SymbolicBDD {
                     break;
                 }
             }
-            left = Self::combine(operands, |l, r| {
-                Self::BinaryOp(op, Box::new(l), Box::new(r))
-            })
-            .expect("a binary operator has operands");
+            left = Self::chain(op, operands);
         }
 
         Ok(left)
@@ -1760,12 +1753,9 @@ impl SymbolicBDD {
                                 |t| matches!(t, SymbolicBDDToken::Ident(v) if v.name.as_ref() == name),
                             )
                         {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "{name} is used before its definition at line {line}, column {column}"
-                                ),
-                            ));
+                            return Err(invalid(format!(
+                                "{name} is used before its definition at {token_position}"
+                            )));
                         }
                         result.push(SymbolicBDDToken::Assign);
                     }
@@ -1795,15 +1785,10 @@ impl SymbolicBDD {
                     }
                     ";" => result.push(SymbolicBDDToken::Semicolon),
                     _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "unknown symbol `{}` at line {}, column {}",
-                                symbol.as_str(),
-                                token_position.line,
-                                token_position.column
-                            ),
-                        ));
+                        return Err(invalid(format!(
+                            "unknown symbol `{}` at {token_position}",
+                            symbol.as_str()
+                        )));
                     }
                 }
             } else if let Some(reference) = c.name("reference") {
@@ -1861,13 +1846,7 @@ impl SymbolicBDD {
             } else if c.name("comment").is_some() {
                 // ignore comments
             } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "unknown token at line {}, column {}",
-                        token_position.line, token_position.column
-                    ),
-                ));
+                return Err(invalid(format!("unknown token at {token_position}")));
             }
 
             while positions.len() < result.len() {

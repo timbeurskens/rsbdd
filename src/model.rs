@@ -43,6 +43,11 @@ impl fmt::Display for Model {
     }
 }
 
+/// Whether a time limit has passed
+pub(crate) fn is_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 /// A model of clauses over the smallest domain that has one, searched up to `MODEL_SIZE` elements or until a domain
 /// needs more than `NODE_BUDGET` BDD nodes or `SEARCH_BUDGET` decisions, or the deadline has passed
 pub(crate) fn find_model(
@@ -58,7 +63,7 @@ pub(crate) fn find_model(
         search.env.gc();
         if search.env.size() > NODE_BUDGET
             || search.decisions > SEARCH_BUDGET
-            || search.is_expired()
+            || is_expired(deadline)
         {
             break;
         }
@@ -114,10 +119,6 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn is_expired(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
     fn model(&mut self, clauses: &[Clause]) -> Option<Model> {
         for clause in clauses {
             for tuple in itertools::repeat_n(0..self.n, clause.vars.len()).multi_cartesian_product()
@@ -125,7 +126,7 @@ impl<'a> Search<'a> {
                 let mut vars = clause.vars.clone();
                 let mut tuple = tuple;
                 let assumed = self.env.mk_const(false);
-                if self.is_expired()
+                if is_expired(self.deadline)
                     || !self.flatten(&clause.literals, &mut vars, &mut tuple, assumed)
                 {
                     return None;
@@ -201,7 +202,7 @@ impl<'a> Search<'a> {
         };
 
         self.decisions += 1;
-        if self.decisions > SEARCH_BUDGET || self.is_expired() {
+        if self.decisions > SEARCH_BUDGET || is_expired(self.deadline) {
             return None;
         }
         let mdn = self.variables[v].args().iter().copied().chain(mdn).max();
@@ -220,6 +221,9 @@ impl<'a> Search<'a> {
             let units = vec![(v, value)];
             if let Some(values) = self.solve(constraints.clone(), values.clone(), units, mdn) {
                 return Some(values);
+            }
+            if is_expired(self.deadline) {
+                return None;
             }
         }
         None

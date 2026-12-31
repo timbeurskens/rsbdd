@@ -184,34 +184,3 @@ fn test_closed_pipe() -> io::Result<()> {
     assert_eq!(output.status.code(), Some(10));
     Ok(())
 }
-
-#[test]
-fn test_ignored_options() -> io::Result<()> {
-    for options in [
-        &["-t"][..],
-        &["-v"],
-        &["-m"],
-        &["-r"],
-        &["-g"],
-        &["-b", "2"],
-        &["-c", "true"],
-        &["-f", "true"],
-        &["-d", "-"],
-        &["-p", "-"],
-        &["-w", "-"],
-        &["-o", "ordering.txt"],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_rsbdd"))
-            .args(["--prove", "-e", "a"])
-            .args(options)
-            .output()?;
-        let error = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(output.status.code(), Some(2), "{options:?}");
-        assert!(error.contains("cannot be used with"), "{error}");
-    }
-    let output = Command::new(env!("CARGO_BIN_EXE_rsbdd"))
-        .args(["--timeout", "1", "-e", "a"])
-        .output()?;
-    assert_eq!(output.status.code(), Some(2));
-    Ok(())
-}
