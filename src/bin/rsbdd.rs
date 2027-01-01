@@ -267,8 +267,11 @@ fn run() -> anyhow::Result<ExitCode> {
         let outcome =
             Prover::prove_within(&parsed, args.witness, args.timeout.map(Duration::from_secs))?;
         let (mut lines, message, status) = match outcome {
-            Outcome::Proven(mut lines, witnesses) => {
+            Outcome::Proven(mut lines, witnesses, facts) => {
                 lines.extend(witnesses.iter().map(|w| format!("witness: {w}")));
+                if !facts.is_empty() {
+                    lines.push(format!("where {}", facts.join(", ")));
+                }
                 (lines, "theorem", 10)
             }
             Outcome::Disproven(model) => {

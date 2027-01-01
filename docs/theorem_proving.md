@@ -227,8 +227,17 @@ theorem
   theorem
   ```
 
-  In [steamroller.txt](../examples/fol/steamroller.txt), `x = sk4, y = sk6` are the Skolem constants of the fox and the
-  bird, as the proof has the clauses `fox(sk4)` and `bird(sk6)`: the fox eats the bird. A `_` stands for any value.
+  A value may have Skolem functions, and a `where` line then prints what the proof assumes of them. In
+  [steamroller.txt](../examples/fol/steamroller.txt), the fox eats the bird:
+
+  ```
+  witness: x = sk4, y = sk6
+  where fox(sk4), bird(sk6)
+  ```
+
+  These are the shortest clauses with the function, such as `-person(x) | mother(sk2(x), x)` for 'every person has a
+  mother'. If there are none, the line names the variable that it replaces: `forall x # exists y # y = f(x)` has the
+  witness `y = f(sk1)`, where `sk1 stands for x`. A `_` stands for any value.
   Not every proof finds a single value: `p(A) | p(B) => exists x # p(x)` has the witness `x = B or x = A`, and the
   goal also holds if the `exists` is replaced by the disjunction for these values. Values that the proof used but does
   not need are left out if a short search proves the goal without them. An `exists` inside the body of another one, such

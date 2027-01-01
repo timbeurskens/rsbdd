@@ -80,5 +80,6 @@ status: 10
 445. -wolf(sk2) | -fox(sk4) [superposition 443, 17]
 451. false [simplification 445, 1, 3]
 witness: x = sk4, y = sk6
+where fox(sk4), bird(sk6)
 theorem
 --- stderr

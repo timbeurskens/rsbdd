@@ -444,11 +444,51 @@ fn test_witness_values() -> io::Result<()> {
     ];
     for (formula, expected) in cases {
         let parsed = ParsedFormula::parse(Rc::new(BDDEnv::new()), &mut formula.as_bytes(), None)?;
-        let Outcome::Proven(_, witnesses) = Prover::prove(&parsed, true)? else {
+        let Outcome::Proven(_, witnesses, _) = Prover::prove(&parsed, true)? else {
             panic!("{formula} is not proven");
         };
         let witnesses: Vec<_> = witnesses.iter().map(ToString::to_string).collect();
         assert_eq!(witnesses, expected, "{formula}");
+    }
+    Ok(())
+}
+
+/// What the proof assumes of the Skolem functions in the values of the witnesses
+#[test]
+fn test_witness_facts() -> io::Result<()> {
+    let cases: [(&str, &[&str]); 7] = [
+        (
+            "(exists x # fox(x) & red(x)) & (exists x # fox(x) & -red(x)) => exists x # red(x)",
+            &["fox(sk1)", "red(sk1)"],
+        ),
+        (
+            "(forall x # person(x) => exists y # mother(y, x)) & person(Tim) => exists z # mother(z, Tim)",
+            &["-person(x) | mother(sk2(x), x)"],
+        ),
+        (
+            "(exists x # p(x) | q(x)) => exists y # p(y) | q(y)",
+            &["p(sk1) | q(sk1)"],
+        ),
+        // a fact mentions a constant that is not in the witness
+        (
+            "(exists x, y # r(x, y) & s(y)) => exists z # exists w # r(z, w)",
+            &["r(sk1, sk2)", "s(sk2)"],
+        ),
+        // there is no fact, and the negated quantifier itself is not one
+        ("forall x # exists y # y = f(x)", &["sk1 stands for x"]),
+        ("exists x # d(x) => forall y # d(y)", &["sk2 stands for y"]),
+        ("p(A) => exists x # p(x)", &[]),
+    ];
+    for (formula, expected) in cases {
+        let parsed = ParsedFormula::parse(Rc::new(BDDEnv::new()), &mut formula.as_bytes(), None)?;
+        let Outcome::Proven(_, _, facts) = Prover::prove(&parsed, true)? else {
+            panic!("{formula} is not proven");
+        };
+        assert_eq!(facts, expected, "{formula}");
+        let Outcome::Proven(_, _, facts) = Prover::prove(&parsed, false)? else {
+            panic!("{formula} is not proven");
+        };
+        assert!(facts.is_empty(), "{formula}");
     }
     Ok(())
 }

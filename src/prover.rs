@@ -34,8 +34,9 @@ const GOAL: &str = "negated goal";
 /// The result of a proof attempt
 pub enum Outcome {
     /// The formula is valid, with the derivation of the empty clause and the witnesses of the existential quantifiers of
-    /// the goal
-    Proven(Vec<String>, Vec<Witness>),
+    /// the goal. The last list explains the Skolem functions in the values of the witnesses: what the proof assumes of
+    /// them.
+    Proven(Vec<String>, Vec<Witness>, Vec<String>),
     /// The formula is not valid: the clauses are saturated without the empty clause, or have a finite countermodel
     Disproven(Option<Model>),
     /// No proof was found within the step, time or memory limit
@@ -129,6 +130,8 @@ pub struct Prover {
     witnesses: Vec<Witness>,
     // the variables of the outermost existential quantifiers of the goal, each with its variable in the clauses
     blocks: Vec<Vec<(NamedSymbol, NamedSymbol)>>,
+    // the Skolem functions and constants, each with the variable it replaces
+    skolems: FxHashMap<NamedSymbol, NamedSymbol>,
     // the instances of the last empty clause
     used: Vec<Instance>,
     // the estimated number of bytes used by the clauses, and its limit
@@ -181,6 +184,7 @@ impl Prover {
             witnessing: false,
             witnesses: Vec::new(),
             blocks: Vec::new(),
+            skolems: FxHashMap::default(),
             used: Vec::new(),
             memory: 0,
             deadline,
@@ -265,7 +269,7 @@ impl Prover {
         };
         prover.deadline = after(time_limit.map(|limit| limit / 2));
         let outcome = prover.saturate(PROVER_STEPS)?;
-        if let Outcome::Proven(proof, _) = outcome {
+        if let Outcome::Proven(proof, ..) = outcome {
             let instances = std::mem::take(&mut prover.used);
             // everything follows from contradictory rules, also if this proof happens to use the goal
             if !no_rules {
@@ -277,7 +281,8 @@ impl Prover {
             }
             prover.deadline = deadline;
             prover.values(&clauses, instances);
-            return Ok(Outcome::Proven(proof, prover.witnesses));
+            let facts = prover.facts(&clauses);
+            return Ok(Outcome::Proven(proof, prover.witnesses, facts));
         }
         // the derived clauses may use all memory of the limit
         prover.clauses.truncate(input);
@@ -542,6 +547,9 @@ impl Prover {
                 if let Some(block) = scope.block {
                     self.blocks[block].push((v.clone(), symbol.clone()));
                 }
+                if !universal {
+                    self.skolems.insert(symbol.clone(), v.clone());
+                }
                 let value = if universal {
                     self.variables.insert(symbol.clone());
                     DomainConstant::Terminal(symbol)
@@ -727,6 +735,68 @@ impl Prover {
                 self.witnesses.push(Witness::Values(vars, alternatives));
             }
         }
+    }
+
+    /// What the proof assumes of the Skolem functions in the values of the witnesses, from the clauses of the axioms and
+    /// the negated goal: the shortest clauses with the function, or the variable it replaces if there are none
+    fn facts(&self, clauses: &[Clause]) -> Vec<String> {
+        let skolems = |terms: &mut dyn Iterator<Item = &DomainConstant>| -> Vec<NamedSymbol> {
+            let mut subterms = Vec::new();
+            for t in terms {
+                positions(t, &mut vec![], &mut subterms);
+            }
+            subterms
+                .into_iter()
+                .map(|(_, t)| functor(t).0)
+                .filter(|f| self.skolems.contains_key(f))
+                .unique()
+                .collect()
+        };
+        // the clauses of the witnessed quantifiers are what the proof refutes, and definitions have no meaning in the goal
+        let clauses: Vec<_> = clauses
+            .iter()
+            .filter(|clause| {
+                clause.instances.is_empty()
+                    && clause.literals.iter().all(|l| {
+                        let f = functor(&l.l).0;
+                        !made_by_prover(&f) || self.skolems.contains_key(&f) || l.r != self.top
+                    })
+            })
+            .map(|clause| {
+                let mut terms = clause.literals.iter().flat_map(|l| [&l.l, &l.r]);
+                (clause, skolems(&mut terms))
+            })
+            .collect();
+
+        let mut explained = skolems(&mut self.witnesses.iter().flat_map(|w| {
+            match w {
+                Witness::Atoms(_) => [].iter(),
+                Witness::Values(_, alternatives) => alternatives.as_slice().iter(),
+            }
+            .flatten()
+        }));
+        let mut facts = Vec::new();
+        let mut i = 0;
+        while let Some(f) = explained.get(i).cloned() {
+            i += 1;
+            let shortest = clauses
+                .iter()
+                .filter(|(_, skolems)| skolems.contains(&f))
+                .min_set_by_key(|(clause, _)| clause.literals.len());
+            if shortest.is_empty() {
+                facts.push(format!("{f} stands for {}", self.skolems[&f]));
+            }
+            for (clause, skolems) in shortest {
+                facts.push(self.display(clause));
+                // the clause may mention Skolem functions that are not in the values
+                for other in skolems {
+                    if !explained.contains(other) {
+                        explained.push(other.clone());
+                    }
+                }
+            }
+        }
+        facts.into_iter().unique().collect()
     }
 
     /// Unify the instances of the same block: a proof may use `x = A` and `y = B` in different clauses
@@ -985,7 +1055,11 @@ impl Prover {
             ));
         }
         self.used.clone_from(&self.clauses[c].instances);
-        Ok(Outcome::Proven(self.proof(derivation), Vec::new()))
+        Ok(Outcome::Proven(
+            self.proof(derivation),
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 
     fn saturate(&mut self, steps: usize) -> io::Result<Outcome> {
