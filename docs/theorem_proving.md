@@ -212,6 +212,37 @@ theorem
   ```
 
   For [sudoku.txt](../examples/fol/sudoku.txt), the witness is the solution of the sudoku.
+- `--witness` also prints the values of the variables of every outermost `exists` of the goal that the proof uses:
+
+  ```bash
+  rsbdd --prove --witness -e 'p(A) & q(B) => exists x, y # p(x) & q(y)'
+  ```
+  ```
+  1. p(A) [negated goal]
+  2. q(B) [negated goal]
+  3. -p(x) | -q(y) [negated goal]
+  12. -q(y) [superposition 1, 3]
+  14. false [superposition 2, 12]
+  witness: x = A, y = B
+  theorem
+  ```
+
+  A value may have Skolem functions, and a `where` line then prints what the proof assumes of them. In
+  [steamroller.txt](../examples/fol/steamroller.txt), the fox eats the bird:
+
+  ```
+  witness: x = sk4, y = sk6
+  where fox(sk4), bird(sk6)
+  ```
+
+  These are the shortest clauses with the function, such as `-person(x) | mother(sk2(x), x)` for 'every person has a
+  mother'. If there are none, the line names the variable that it replaces: `forall x # exists y # y = f(x)` has the
+  witness `y = f(sk1)`, where `sk1 stands for x`. A `_` stands for any value.
+  Not every proof finds a single value: `p(A) | p(B) => exists x # p(x)` has the witness `x = B or x = A`, and the
+  goal also holds if the `exists` is replaced by the disjunction for these values. Values that the proof used but does
+  not need are left out if a short search proves the goal without them. An `exists` inside the body of another one, such
+  as `exists x # p(x) & exists y # q(x, y)`, has no witness of its own, unlike `exists x # exists y # ..`. The same
+  holds for variables that are quantified together with a boolean variable.
 
   The differences between `--prove` and finite mode are described in
   [Finite mode and first-order proofs](finite_and_first_order.md).

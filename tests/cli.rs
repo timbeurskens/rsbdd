@@ -173,6 +173,15 @@ fn test_witness() {
 }
 
 #[test]
+fn test_witness_values() {
+    insta::assert_snapshot!(run(&[
+        "--prove",
+        "--witness",
+        "examples/fol/steamroller.txt"
+    ]));
+}
+
+#[test]
 fn test_rewritten() {
     insta::assert_snapshot!(run(&[
         "-w",
